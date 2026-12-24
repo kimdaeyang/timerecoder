@@ -4,13 +4,20 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use wasapi::{
+    AudioClient, Device, DeviceEnumerator, DeviceState, Direction, SampleType, StreamMode,
+    WaveFormat,
+};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -20,6 +27,147 @@ const HNS_PER_SEC: i128 = 10_000_000;
 const POLL: Duration = Duration::from_millis(8);
 const DRAIN: Duration = Duration::from_millis(150);
 pub const MAX_LATE: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub struct Peak(AtomicU32);
+
+impl Peak {
+    fn observe(&self, amplitude: f32) {
+        self.0
+            .fetch_max(amplitude.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn observe_pcm(&self, bytes: &[u8]) {
+        let peak = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        self.observe(f32::from(peak) / 32768.0);
+    }
+
+    pub fn take(&self) -> f32 {
+        f32::from_bits(self.0.swap(0, Ordering::Relaxed))
+    }
+}
+
+pub struct Source {
+    pub device_id: Option<String>,
+    pub peak: Arc<Peak>,
+}
+
+#[derive(Default, Clone)]
+pub struct Endpoints {
+    pub devices: Vec<(String, String)>,
+    pub selected: String,
+    pub error: Option<String>,
+}
+
+pub struct Monitor {
+    commands: mpsc::Sender<Option<String>>,
+    pub endpoints: Arc<RwLock<Endpoints>>,
+    pub peak: Arc<Peak>,
+}
+
+impl Monitor {
+    pub fn start(selected: Option<String>) -> Result<Self> {
+        let (commands, changes) = mpsc::channel();
+        let endpoints = Arc::new(RwLock::new(Endpoints::default()));
+        let peak = Arc::new(Peak::default());
+        let shared = endpoints.clone();
+        let meter = peak.clone();
+        thread::Builder::new()
+            .name("endpoint meter".into())
+            .spawn(move || {
+                if let Err(error) = monitor(selected, changes, &shared, &meter) {
+                    shared.write().unwrap().error = Some(format!("{error:#}"));
+                }
+            })?;
+        Ok(Self {
+            commands,
+            endpoints,
+            peak,
+        })
+    }
+
+    pub fn select(&self, id: Option<String>) {
+        let _ = self.commands.send(id);
+    }
+}
+
+fn endpoint(enumerator: &DeviceEnumerator, id: Option<&str>) -> Result<Device> {
+    let device = match id {
+        Some(id) => enumerator
+            .get_device(id)
+            .context("선택한 장치를 찾을 수 없습니다.")?,
+        None => enumerator
+            .get_default_device(Direction::Render)
+            .context("Windows 기본 출력 장치를 찾을 수 없습니다.")?,
+    };
+    ensure!(
+        device.get_state()? == DeviceState::Active,
+        "선택한 장치가 연결되지 않았습니다."
+    );
+    Ok(device)
+}
+
+// Endpoint metering exposes only a peak value. No capture stream is opened while idle.
+fn monitor(
+    mut selected: Option<String>,
+    changes: mpsc::Receiver<Option<String>>,
+    shared: &RwLock<Endpoints>,
+    peak: &Peak,
+) -> Result<()> {
+    wasapi::initialize_mta().ok()?;
+    let _com = Com;
+    let enumerator = DeviceEnumerator::new()?;
+    loop {
+        let mut list = Endpoints::default();
+        for (direction, label) in [(Direction::Render, "출력"), (Direction::Capture, "입력")] {
+            if let Ok(collection) = enumerator.get_device_collection(direction) {
+                for index in 0..collection.get_nbr_devices().unwrap_or(0) {
+                    if let Ok(device) = collection.get_device_at_index(index)
+                        && let (Ok(id), Ok(name)) = (device.get_id(), device.get_friendlyname())
+                    {
+                        list.devices.push((id, format!("{label} · {name}")));
+                    }
+                }
+            }
+        }
+        let mut meter = endpoint(&enumerator, selected.as_deref()).and_then(|device| {
+            list.selected = device.get_friendlyname()?;
+            Ok(device.get_audiometerinformation()?)
+        });
+        if let Err(error) = &meter {
+            list.error = Some(format!("{error:#}"));
+        }
+        *shared.write().unwrap() = list;
+        // Re-resolve the Windows default and hot-plugged devices periodically.
+        for _ in 0..100 {
+            if let Ok(current) = &meter {
+                match current.get_peak_value() {
+                    Ok(value) => peak.observe(value),
+                    Err(error) => {
+                        shared.write().unwrap().error = Some(error.to_string());
+                        // Keep polling for device changes without spinning on an invalid endpoint.
+                        meter = Err(error.into());
+                    }
+                }
+            }
+            match changes.recv_timeout(Duration::from_millis(25)) {
+                Ok(id) => {
+                    selected = id;
+                    peak.take();
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
 
 pub struct Saved {
     pub path: PathBuf,
@@ -40,6 +188,7 @@ pub fn record(
     start: Instant,
     duration: Duration,
     stop: &AtomicBool,
+    source: &Source,
 ) -> Result<Option<Saved>> {
     if stop.load(Ordering::Relaxed) {
         return Ok(None);
@@ -47,7 +196,7 @@ pub fn record(
     let dir = path.parent().context("녹음 폴더를 찾을 수 없습니다.")?;
     fs::create_dir_all(dir)?;
     encode(path, |output, state| {
-        capture(output, start, duration, stop, state)
+        capture(output, start, duration, stop, state, source)
     })
 }
 
@@ -136,7 +285,7 @@ fn encode(
     }
     let warning = match &result {
         Ok(true) if !state.signal => {
-            Some("기본 출력 장치에서 들리는 신호가 없어 무음으로 저장했습니다.".to_owned())
+            Some("선택 장치에서 신호가 없어 무음으로 저장했습니다.".to_owned())
         }
         Ok(true) => None,
         Ok(false) => Some("녹음이 중단되어 수집된 부분만 저장했습니다.".to_owned()),
@@ -193,10 +342,11 @@ fn capture(
     duration: Duration,
     stop: &AtomicBool,
     state: &mut CaptureState,
+    source: &Source,
 ) -> Result<bool> {
     wasapi::initialize_mta().ok()?;
     let _com = Com;
-    let client = prepare_loopback()?;
+    let client = prepare_capture(source.device_id.as_deref())?;
     let capture = client.get_audiocaptureclient()?;
     let start_hns = qpc_at(start)?;
     let end = start + duration;
@@ -257,6 +407,7 @@ fn capture(
             let bytes = &packet[from..to];
             state.signal |= bytes.iter().any(|byte| *byte != 0);
             output.write_all(bytes)?;
+            source.peak.observe_pcm(bytes);
             state.frames = last;
         }
         if now >= end + DRAIN || state.frames == limit {
@@ -275,10 +426,8 @@ fn capture(
     Ok(false)
 }
 
-fn prepare_loopback() -> Result<AudioClient> {
-    let device = DeviceEnumerator::new()?
-        .get_default_device(Direction::Render)
-        .context("Windows 기본 출력 장치를 찾을 수 없습니다.")?;
+fn prepare_capture(device_id: Option<&str>) -> Result<AudioClient> {
+    let device = endpoint(&DeviceEnumerator::new()?, device_id)?;
     let mut client = device.get_iaudioclient()?;
     let format = WaveFormat::new(
         16,
@@ -430,10 +579,38 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Windows playback endpoint"]
+    fn default_endpoint_and_explicit_selection_have_the_same_idle_meter() -> Result<()> {
+        wasapi::initialize_mta().ok()?;
+        let _com = Com;
+        let enumerator = DeviceEnumerator::new()?;
+        let default = endpoint(&enumerator, None)?;
+        let id = default.get_id()?;
+        let selected = endpoint(&enumerator, Some(&id))?;
+        assert_eq!(selected.get_direction(), Direction::Render);
+        assert_eq!(selected.get_id()?, id);
+        let meter = selected.get_audiometerinformation()?;
+        assert!((0.0..=1.0).contains(&meter.get_peak_value()?));
+        assert!(endpoint(&enumerator, Some("missing-timerecoder-endpoint")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Windows playback endpoint"]
     fn initializes_loopback_without_starting_the_stream() {
         wasapi::initialize_mta().ok().unwrap();
         let _com = Com;
-        let client = prepare_loopback().unwrap();
+        let client = prepare_capture(None).unwrap();
         let _capture = client.get_audiocaptureclient().unwrap();
+    }
+
+    #[test]
+    fn peak_retains_loudest_signed_sample_until_ui_reads_it() {
+        let peak = Peak::default();
+        peak.observe_pcm(&[0, 0, 0, 128]);
+        peak.observe_pcm(&[0, 64, 0, 0]);
+        assert_eq!(peak.take(), 1.0);
+        assert_eq!(peak.take(), 0.0);
+        peak.observe_pcm(&[0, 64, 0, 0]);
+        assert_eq!(peak.take(), 0.5);
     }
 }

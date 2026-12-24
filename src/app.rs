@@ -3,13 +3,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, Frame, RichText, Stroke, Vec2,
@@ -24,16 +24,18 @@ use crate::{
     trim::{self, Format, Waveform},
 };
 
+const LIVE: Color32 = Color32::from_rgb(255, 120, 113);
 const ACCENT: Color32 = Color32::from_rgb(107, 214, 183);
 const MUTED: Color32 = Color32::from_rgb(162, 176, 193);
 const PANEL: Color32 = Color32::from_rgb(26, 34, 46);
 const BORDER: Color32 = Color32::from_rgb(50, 63, 80);
 const WARNING: Color32 = Color32::from_rgb(249, 190, 119);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Schedule,
-    Trim,
+struct Active {
+    title: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    peak: Arc<audio::Peak>,
 }
 
 pub struct RecorderApp {
@@ -46,16 +48,21 @@ struct State {
     config: Config,
     engine: Engine,
     local_zone: Tz,
-    tab: Tab,
+    settings_open: bool,
+    editor_open: bool,
+    monitor: audio::Monitor,
     draft: Draft,
-    active: HashMap<Uuid, (String, DateTime<Utc>)>,
+    active: HashMap<Uuid, Active>,
     events: VecDeque<Notice>,
     message: Option<(String, bool)>,
     editor: Option<Editor>,
     edit_job: Option<mpsc::Receiver<Result<EditResult>>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Notice {
+    start: Option<DateTime<Utc>>,
+    id: Option<Uuid>,
     text: String,
     warning: bool,
     file: Option<PathBuf>,
@@ -169,25 +176,45 @@ impl eframe::App for RecorderApp {
     }
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        // Include partial files finalized while the window was closing.
+        self.engine.shutdown();
+        self.poll();
+    }
+}
+
 impl State {
     fn open() -> Result<Self> {
         let (store, config) = Store::open()?;
+        Self::from_config(store, config)
+    }
+
+    fn from_config(store: Store, config: Config) -> Result<Self> {
         let local_zone = iana_time_zone::get_timezone()
             .ok()
             .and_then(|zone| zone.parse::<Tz>().ok())
             .unwrap_or(chrono_tz::Asia::Seoul);
         let engine = Engine::start(config.clone())?;
+        let monitor = audio::Monitor::start(config.device_id.clone())?;
+        let mut message = None;
+        let events = store.history().unwrap_or_else(|error| {
+            message = Some((format!("녹음 내역 불러오기 실패 · {error:#}"), true));
+            VecDeque::new()
+        });
         Ok(Self {
             encoder_ready: audio::encoder_available(),
             store,
             config,
             engine,
             local_zone,
-            tab: Tab::Schedule,
+            settings_open: false,
+            editor_open: false,
+            monitor,
             draft: Draft::new(local_zone, None),
             active: HashMap::new(),
-            events: VecDeque::new(),
-            message: None,
+            events,
+            message,
             editor: None,
             edit_job: None,
         })
@@ -204,32 +231,48 @@ impl State {
             self.draft.date = now.with_timezone(&zone).date_naive().to_string();
             self.draft.auto_date = false;
         }
+        let display_now = now.unwrap_or_else(Utc::now);
+        let local = display_now.with_timezone(&self.local_zone);
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::new()
                     .fill(Color32::from_rgb(19, 25, 35))
-                    .inner_margin(egui::Margin::symmetric(24, 14)),
+                    .inner_margin(egui::Margin::symmetric(22, 14)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("timerecoder")
-                            .size(23.0)
+                            .size(22.0)
                             .strong()
                             .color(ACCENT),
                     );
-                    ui.add_space(20.0);
-                    ui.selectable_value(&mut self.tab, Tab::Schedule, "예약 녹음");
-                    ui.selectable_value(&mut self.tab, Tab::Trim, "구간 편집");
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({})",
+                            local.format("%Y. %m. %d"),
+                            DAY_LABELS[local.weekday().num_days_from_monday() as usize]
+                        ))
+                        .color(MUTED),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label, color) = if !self.active.is_empty() {
-                            ("녹음 준비 · 진행 중", WARNING)
-                        } else if now.is_some() {
-                            ("표준시 연결됨", ACCENT)
+                        if ui.add(primary("예약 설정")).clicked() {
+                            self.settings_open = true;
+                            self.message = None;
+                        }
+                        if ui.button("구간 편집").clicked() {
+                            self.editor_open = true;
+                            self.message = None;
+                        }
+                        if now.is_some() {
+                            ui.label(
+                                RichText::new(local.format("%H:%M:%S").to_string()).size(19.0),
+                            )
+                            .on_hover_text(self.local_zone.name());
                         } else {
-                            ("표준시 대기 중", WARNING)
-                        };
-                        ui.colored_label(color, label);
+                            ui.colored_label(WARNING, "표준시 대기 중");
+                        }
                     });
                 });
             });
@@ -237,23 +280,300 @@ impl State {
             .frame(
                 Frame::new()
                     .fill(Color32::from_rgb(16, 22, 31))
-                    .inner_margin(egui::Margin::same(24)),
+                    .inner_margin(egui::Margin::same(22)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt("today")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some((message, error)) = &self.message {
-                            ui.colored_label(if *error { WARNING } else { ACCENT }, message);
-                            ui.add_space(8.0);
+                        if !self.settings_open && !self.editor_open {
+                            self.feedback(ui);
                         }
-                        match self.tab {
-                            Tab::Schedule => self.schedules(ui, &status, now),
-                            Tab::Trim => self.trimming(ui),
-                        }
+                        self.dashboard(ui, display_now, now.is_some());
                     });
             });
-        ctx.request_repaint_after(Duration::from_millis(150));
+
+        let mut settings = self.settings_open;
+        egui::Window::new("예약 설정")
+            .open(&mut settings)
+            .collapsible(false)
+            .default_width(835.0)
+            .default_height(565.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                self.feedback(ui);
+                self.schedules(ui, &status, now);
+            });
+        self.settings_open = settings;
+        let mut edit = self.editor_open;
+        egui::Window::new("녹음 파일 편집")
+            .open(&mut edit)
+            .collapsible(false)
+            .default_width(760.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                self.feedback(ui);
+                self.trimming(ui);
+            });
+        self.editor_open = edit;
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn feedback(&self, ui: &mut egui::Ui) {
+        if let Some((message, error)) = &self.message {
+            ui.colored_label(if *error { WARNING } else { ACCENT }, message);
+            ui.add_space(6.0);
+        }
+    }
+
+    fn dashboard(&mut self, ui: &mut egui::Ui, now: DateTime<Utc>, synced: bool) {
+        let endpoint = self.monitor.endpoints.read().unwrap().clone();
+        let recording = self
+            .active
+            .values()
+            .any(|job| now >= job.start && now < job.end);
+        let incoming = self.monitor.peak.take();
+        let mut captured = 0.0_f32;
+        for job in self.active.values() {
+            let value = job.peak.take();
+            if now >= job.start && now < job.end {
+                captured = captured.max(value);
+            }
+        }
+        let label = if recording {
+            "녹음 중"
+        } else if !self.active.is_empty() {
+            "녹음 준비 중"
+        } else if !self.encoder_ready {
+            "인코더 확인 필요"
+        } else if endpoint.error.is_some() {
+            "장치 확인 필요"
+        } else if !synced {
+            "표준시 대기 중"
+        } else {
+            "녹음 대기 중"
+        };
+        let level = if recording { captured } else { incoming };
+        let current = ui.ctx().animate_value_with_time(
+            egui::Id::new(("meter decay", recording)),
+            level,
+            0.16,
+        );
+        let displayed_peak = level.max(current);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let color = if recording {
+                    LIVE
+                } else if !synced || endpoint.error.is_some() || !self.encoder_ready {
+                    WARNING
+                } else {
+                    ACCENT
+                };
+                ui.label(
+                    RichText::new(format!("●  {label}"))
+                        .strong()
+                        .size(20.0)
+                        .color(color),
+                );
+                ui.add_space(10.0);
+                ui.label(RichText::new(&endpoint.selected).color(MUTED));
+            });
+            if !self.encoder_ready {
+                ui.colored_label(WARNING, "FFmpeg MP3 인코더를 확인하세요.");
+            }
+            if let Some(error) = &endpoint.error {
+                ui.colored_label(WARNING, error);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(if recording {
+                    "녹음 레벨"
+                } else {
+                    "입력 레벨"
+                });
+                meter(ui, displayed_peak);
+            });
+        });
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.heading("오늘의 녹음 예약");
+            ui.label(RichText::new(self.local_zone.name()).color(MUTED));
+        });
+        let zone = self.local_zone;
+        let mut rows = Vec::new();
+        for schedule in &self.config.schedules {
+            for item in schedule.today(now, zone) {
+                if self
+                    .active
+                    .get(&schedule.id)
+                    .is_some_and(|job| job.start == item.start)
+                    || self.events.iter().any(|event| {
+                        event.id == Some(schedule.id) && event.start == Some(item.start)
+                    })
+                {
+                    continue;
+                }
+                let state = if item.start < now - chrono::TimeDelta::seconds(1) {
+                    "녹음 누락"
+                } else if !synced {
+                    "표준시 대기 중"
+                } else if !self.encoder_ready || endpoint.error.is_some() {
+                    "설정 확인 필요"
+                } else {
+                    "녹음 대기 중"
+                };
+                rows.push((item.start, item.end, &schedule.title, state));
+            }
+        }
+        for job in self.active.values() {
+            let state = if now < job.start {
+                "녹음 준비 중"
+            } else if now >= job.end {
+                "저장 중"
+            } else {
+                "녹음 중"
+            };
+            rows.push((job.start, job.end, &job.title, state));
+        }
+        rows.sort_by_key(|row| row.0);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if rows.is_empty() {
+                ui.colored_label(MUTED, "오늘 남은 예약이 없습니다.");
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("lineup")
+                .max_height(250.0)
+                .show(ui, |ui| {
+                    for (index, (start, end, title, state)) in rows.into_iter().enumerate() {
+                        if index > 0 {
+                            ui.separator();
+                        }
+                        let start = start.with_timezone(&zone);
+                        let end = end.with_timezone(&zone);
+                        let offset = (end.date_naive() - start.date_naive()).num_days();
+                        let day = if offset > 0 {
+                            format!(" +{offset}일")
+                        } else {
+                            String::new()
+                        };
+                        ui.horizontal(|ui| {
+                            let color = match state {
+                                "녹음 중" => LIVE,
+                                "녹음 대기 중" => ACCENT,
+                                _ => WARNING,
+                            };
+                            ui.add_sized(
+                                [168.0, 29.0],
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} – {}{}",
+                                        start.format("%H:%M:%S"),
+                                        end.format("%H:%M:%S"),
+                                        day
+                                    ))
+                                    .color(MUTED),
+                                ),
+                            );
+                            ui.add_sized(
+                                [(ui.available_width() - 124.0).max(50.0), 29.0],
+                                egui::Label::new(RichText::new(title).strong().size(16.0))
+                                    .truncate(),
+                            )
+                            .on_hover_text(title);
+                            ui.colored_label(color, state);
+                        });
+                    }
+                });
+        });
+        ui.add_space(15.0);
+        ui.heading("녹음 완료");
+        let mut open = None;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if self.events.is_empty() {
+                ui.colored_label(MUTED, "완료된 녹음이 없습니다.");
+            }
+            for (index, notice) in self.events.iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                let when = notice
+                    .start
+                    .map(|time| {
+                        time.with_timezone(&zone)
+                            .format("%m/%d  %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let color = if notice.warning {
+                    WARNING
+                } else {
+                    Color32::from_rgb(218, 229, 238)
+                };
+                if let Some(path) = &notice.file {
+                    let label = format!("{when}      {}     ·     편집  ›", notice.text);
+                    if ui
+                        .add_enabled(
+                            self.edit_job.is_none(),
+                            egui::Button::new(RichText::new(label).color(color))
+                                .min_size(Vec2::new(ui.available_width(), 32.0))
+                                .frame(false),
+                        )
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        open = Some(path.clone());
+                    }
+                } else {
+                    ui.colored_label(WARNING, format!("{when}      {}", notice.text));
+                }
+            }
+        });
+        if let Some(path) = open {
+            self.load(path);
+        }
+    }
+
+    fn device_settings(&mut self, ui: &mut egui::Ui) {
+        let endpoints = self.monitor.endpoints.read().unwrap().clone();
+        let mut selected = self.config.device_id.clone();
+        let name = selected.as_ref().map_or("Windows 기본 출력 장치", |id| {
+            endpoints
+                .devices
+                .iter()
+                .find(|(key, _)| key == id)
+                .map_or("선택한 장치 연결 끊김", |(_, label)| {
+                    label.as_str()
+                })
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("녹음 장치");
+            egui::ComboBox::from_id_salt("endpoint")
+                .width(315.0)
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, None, "Windows 기본 출력 장치");
+                    for (id, label) in &endpoints.devices {
+                        ui.selectable_value(&mut selected, Some(id.clone()), label);
+                    }
+                });
+            if ui.button("새로 고침").clicked() {
+                self.monitor.select(self.config.device_id.clone());
+            }
+        });
+        if let Some(error) = endpoints.error {
+            ui.colored_label(WARNING, error);
+        }
+        ui.colored_label(MUTED,"출력은 해당 장치에서 재생되는 소리, 입력은 마이크나 라인 입력입니다. 변경은 다음 녹음부터 적용됩니다.");
+        if selected != self.config.device_id {
+            let mut next = self.config.clone();
+            next.device_id = selected;
+            let result = self.commit(next);
+            self.report(result, "녹음 장치를 저장했습니다.");
+        }
     }
 
     fn schedules(&mut self, ui: &mut egui::Ui, status: &Status, now: Option<DateTime<Utc>>) {
@@ -303,6 +623,11 @@ impl State {
             }
         });
         ui.add_space(14.0);
+        ui.add_enabled_ui(self.active.is_empty(), |ui| self.device_settings(ui));
+        if !self.active.is_empty() {
+            ui.colored_label(MUTED, "녹음이 끝나면 장치를 변경할 수 있습니다.");
+        }
+        ui.add_space(12.0);
         ui.columns(2, |columns| {
             card().show(&mut columns[0], |ui| {
                 ui.horizontal(|ui| {
@@ -314,7 +639,6 @@ impl State {
                         }
                     });
                 });
-                ui.label(RichText::new("녹음 소스 · Windows 기본 출력 장치").color(MUTED));
                 ui.label(RichText::new("방송본 보관 · MP3 · 48 kHz 스테레오 · 128 kbps").color(MUTED));
                 if !self.encoder_ready {
                     ui.colored_label(WARNING, "MP3 녹음 불가 · libmp3lame을 지원하는 FFmpeg를 PATH에 설치한 뒤 앱을 다시 실행하세요.");
@@ -368,8 +692,8 @@ impl State {
                                 },
                             );
                         });
-                        if let Some((_, start)) = self.active.get(&schedule.id) {
-                            let activity = if now.is_some_and(|now| now < *start) {
+                        if let Some(active) = self.active.get(&schedule.id) {
+                            let activity = if now.is_some_and(|now| now < active.start) {
                                 "녹음 준비 중"
                             } else {
                                 "녹음 중"
@@ -554,27 +878,6 @@ impl State {
                 }
             });
             ui.label(RichText::new(self.config.output.display().to_string()).color(MUTED));
-            if !self.events.is_empty() {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.strong("이번 실행의 녹음 기록");
-            }
-            let mut open = None;
-            for notice in &self.events {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(if notice.warning { WARNING } else { MUTED }, &notice.text);
-                    if let Some(file) = &notice.file
-                        && ui
-                            .add_enabled(self.edit_job.is_none(), egui::Button::new("편집"))
-                            .clicked()
-                    {
-                        open = Some(file.clone());
-                    }
-                });
-            }
-            if let Some(path) = open {
-                self.load(path);
-            }
         });
     }
 
@@ -656,7 +959,9 @@ impl State {
     }
 
     fn load(&mut self, path: PathBuf) {
-        self.tab = Tab::Trim;
+        self.settings_open = false;
+        self.editor_open = true;
+        self.editor = None;
         self.message = None;
         self.edit_job = Some(job(move || {
             let waveform = trim::waveform(&path)?;
@@ -674,14 +979,30 @@ impl State {
     fn poll(&mut self) {
         while let Ok(event) = self.engine.events.try_recv() {
             let notice = match event {
-                Event::Armed { id, title, start } => {
-                    self.active.insert(id, (title, start));
+                Event::Armed {
+                    id,
+                    title,
+                    start,
+                    end,
+                    peak,
+                } => {
+                    self.active.insert(
+                        id,
+                        Active {
+                            title,
+                            start,
+                            end,
+                            peak,
+                        },
+                    );
                     continue;
                 }
                 Event::Finished { id, title, result } => {
-                    self.active.remove(&id);
+                    let start = self.active.remove(&id).map(|active| active.start);
                     match result {
                         Ok(Some(saved)) => Notice {
+                            start,
+                            id: Some(id),
                             text: saved.warning.clone().map_or_else(
                                 || format!("{title} · MP3 보관 완료"),
                                 |warning| format!("{title} · {warning}"),
@@ -691,20 +1012,27 @@ impl State {
                         },
                         Ok(None) => continue,
                         Err(error) => Notice {
+                            start,
+                            id: Some(id),
                             text: format!("{title} · 녹음 실패 · {error:#}"),
                             warning: true,
                             file: None,
                         },
                     }
                 }
-                Event::Skipped { title } => Notice {
+                Event::Skipped { id, title, start } => Notice {
+                    start: Some(start),
+                    id: Some(id),
                     text: format!("{title} · 시작 시각을 지나 예약을 건너뛰었습니다."),
                     warning: true,
                     file: None,
                 },
             };
             self.events.push_front(notice);
-            self.events.truncate(20);
+            self.events.truncate(100);
+            if let Err(error) = self.store.save_history(&self.events) {
+                self.message = Some((format!("녹음 내역 저장 실패 · {error:#}"), true));
+            }
         }
         if let Some(job) = &self.edit_job {
             let completed = match job.try_recv() {
@@ -729,6 +1057,9 @@ impl State {
 
     fn commit(&mut self, next: Config) -> Result<()> {
         self.store.save(&next)?;
+        if self.config.device_id != next.device_id {
+            self.monitor.select(next.device_id.clone());
+        }
         self.engine.replace(&next);
         self.config = next;
         Ok(())
@@ -857,6 +1188,40 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui
     response
 }
 
+fn meter(ui: &mut egui::Ui, peak: f32) {
+    let db = 20.0 * peak.log10();
+    let fraction = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new((ui.available_width() - 100.0).max(48.0), 13.0),
+        egui::Sense::hover(),
+    );
+    let count = (rect.width() / 8.0).floor().max(1.0) as usize;
+    let step = rect.width() / count as f32;
+    for index in 0..count {
+        let value = index as f32 / count as f32;
+        let color = if value >= fraction {
+            BORDER
+        } else if value >= 0.95 {
+            LIVE
+        } else if value >= 0.8 {
+            WARNING
+        } else {
+            ACCENT
+        };
+        let pos = rect.min + Vec2::new(index as f32 * step, 0.0);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(pos, Vec2::new(step - 2.0, rect.height())),
+            1.0,
+            color,
+        );
+    }
+    ui.label(if peak > 0.001 {
+        format!("{db:.1} dBFS")
+    } else {
+        "–∞ dBFS".to_owned()
+    });
+}
+
 fn card() -> Frame {
     Frame::new()
         .fill(PANEL)
@@ -906,5 +1271,141 @@ fn configure(ctx: &egui::Context) {
             fonts.families.entry(family).or_default().push(name.clone());
         }
         ctx.set_fonts(fonts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(
+        state: &mut State,
+        ctx: &egui::Context,
+        input: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(940.0, 700.0),
+            )),
+            events: input,
+            ..Default::default()
+        };
+        let frame = ctx.run(raw, |ctx| state.show(ctx));
+        frame
+            .shapes
+            .into_iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = shape.shape {
+                    Some((
+                        text.galley.job.text.clone(),
+                        text.visual_bounding_rect().center(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn click(state: &mut State, ctx: &egui::Context, label: &str) {
+        let frame = render(state, ctx, vec![]);
+        let pos = frame
+            .iter()
+            .find(|(text, _)| text.contains(label))
+            .unwrap_or_else(|| panic!("missing {label} in {frame:?}"))
+            .1;
+        for pressed in [true, false] {
+            render(
+                state,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_opens_settings_and_completed_files_only_on_click() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, config) = Store::open_in(dir.path().to_owned())?;
+        assert!(config.schedules.is_empty());
+        let archive = dir.path().join("fixture.wav");
+        let mut writer = hound::WavWriter::create(
+            &archive,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..96 {
+            writer.write_sample(0_i16)?;
+        }
+        writer.finalize()?;
+        let notices = VecDeque::from([Notice {
+            start: Some(Utc::now()),
+            id: Some(Uuid::nil()),
+            text: "완료방송".into(),
+            warning: false,
+            file: Some(archive.clone()),
+        }]);
+        store.save_history(&notices)?;
+        let mut state = State::from_config(store, config)?;
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        render(&mut state, &ctx, vec![]);
+        let initial = render(&mut state, &ctx, vec![]);
+        assert!(
+            initial
+                .iter()
+                .any(|(text, _)| text.contains("오늘의 녹음 예약"))
+        );
+        assert!(initial.iter().any(|(text, _)| text.contains("입력 레벨")));
+        assert!(!initial.iter().any(|(text, _)| text.contains("방송 이름")));
+        // Exercise the running UI state independently of WASAPI and the scheduler.
+        state.active.insert(
+            Uuid::nil(),
+            Active {
+                title: "진행방송".into(),
+                start: "2020-01-01T00:00:00Z".parse()?,
+                end: "2099-01-01T01:00:00Z".parse()?,
+                peak: Arc::default(),
+            },
+        );
+        let live = render(&mut state, &ctx, vec![]);
+        for name in ["진행방송", "녹음 중", "녹음 레벨"] {
+            assert!(live.iter().any(|(text, _)| text.contains(name)));
+        }
+        state.active.clear();
+        click(&mut state, &ctx, "예약 설정");
+        let form = render(&mut state, &ctx, vec![]);
+        assert!(state.settings_open);
+        assert!(form.iter().any(|(text, _)| text.contains("녹음 장치")));
+        assert!(form.iter().any(|(text, _)| text.contains("방송 이름")));
+        state.settings_open = false;
+        render(&mut state, &ctx, vec![]);
+        click(&mut state, &ctx, "완료방송");
+        assert!(state.editor_open);
+        for _ in 0..100 {
+            state.poll();
+            if state.edit_job.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            state.editor.as_ref().map(|editor| &editor.path),
+            Some(&archive)
+        );
+        Ok(())
     }
 }

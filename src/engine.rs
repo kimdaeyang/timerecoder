@@ -24,6 +24,8 @@ pub enum Event {
         id: Uuid,
         title: String,
         start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        peak: Arc<audio::Peak>,
     },
     Finished {
         id: Uuid,
@@ -31,6 +33,8 @@ pub enum Event {
         result: Result<Option<audio::Saved>>,
     },
     Skipped {
+        id: Uuid,
+        start: DateTime<Utc>,
         title: String,
     },
 }
@@ -69,14 +73,18 @@ impl Engine {
     pub fn replace(&self, config: &Config) {
         *self.config.write().unwrap() = config.clone();
     }
-}
 
-impl Drop for Engine {
-    fn drop(&mut self) {
+    pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -115,11 +123,13 @@ fn run(
                     missed_from = missed_from.max(seen + TimeDelta::nanoseconds(1));
                 }
                 if missed_from < floor
-                    && schedule
+                    && let Some(missed) = schedule
                         .next(missed_from)
-                        .is_some_and(|occurrence| occurrence.start < floor)
+                        .filter(|occurrence| occurrence.start < floor)
                 {
                     let _ = events.send(Event::Skipped {
+                        id: schedule.id,
+                        start: missed.start,
                         title: schedule.title.clone(),
                     });
                 }
@@ -142,10 +152,16 @@ fn run(
                 let path: PathBuf = schedule.recording_path(&config.output, occurrence);
                 let id = schedule.id;
                 let title = schedule.title.clone();
+                let source = audio::Source {
+                    device_id: config.device_id.clone(),
+                    peak: Arc::new(audio::Peak::default()),
+                };
                 let _ = events.send(Event::Armed {
                     id,
                     title: title.clone(),
                     start: occurrence.start,
+                    end: occurrence.end,
+                    peak: source.peak.clone(),
                 });
                 let job_stop = Arc::clone(stop);
                 let job_events = events.clone();
@@ -153,7 +169,7 @@ fn run(
                 match thread::Builder::new()
                     .name("loopback capture".into())
                     .spawn(move || {
-                        let result = audio::record(&path, start, duration, &job_stop);
+                        let result = audio::record(&path, start, duration, &job_stop, &source);
                         let _ = job_events.send(Event::Finished {
                             id,
                             title: job_title,

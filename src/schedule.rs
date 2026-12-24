@@ -103,6 +103,20 @@ impl Schedule {
         (end > start).then_some(Occurrence { start, end })
     }
 
+    /// Include overnight broadcasts and convert both calendar boundaries across zones.
+    pub fn today(&self, now: DateTime<Utc>, zone: Tz) -> impl Iterator<Item = Occurrence> + '_ {
+        let today = now.with_timezone(&zone).date_naive();
+        let local = now.with_timezone(&self.timezone).date_naive();
+        (-2..=2)
+            .filter(move |_| self.enabled)
+            .filter_map(move |offset| local.checked_add_signed(chrono::TimeDelta::days(offset)))
+            .filter_map(|date| self.on_date(date))
+            .filter(move |item| {
+                item.start.with_timezone(&zone).date_naive() == today
+                    || (item.start <= now && now < item.end)
+            })
+    }
+
     pub fn next(&self, at_or_after: DateTime<Utc>) -> Option<Occurrence> {
         let local_date = at_or_after.with_timezone(&self.timezone).date_naive();
         let first = local_date.max(self.first_date);
@@ -136,6 +150,8 @@ impl Schedule {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub device_id: Option<String>,
     pub output: PathBuf,
     pub schedules: Vec<Schedule>,
 }
@@ -147,10 +163,22 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn history<T: serde::de::DeserializeOwned + Default>(&self) -> Result<T> {
+        match fs::read(self.directory.join("history.json")) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn open() -> Result<(Self, Config)> {
         let directory = dirs::data_local_dir()
             .context("Windows 사용자 데이터 폴더를 찾을 수 없습니다.")?
             .join("timerecoder");
+        Self::open_in(directory)
+    }
+
+    pub(crate) fn open_in(directory: PathBuf) -> Result<(Self, Config)> {
         fs::create_dir_all(&directory)?;
         let instance = fs::File::options()
             .read(true)
@@ -169,6 +197,7 @@ impl Store {
         let config = match fs::read(&store.config_path) {
             Ok(data) => serde_json::from_slice(&data).context("config.json을 읽을 수 없습니다.")?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Config {
+                device_id: None,
                 output: dirs::audio_dir()
                     .unwrap_or_else(|| store.directory.clone())
                     .join("timerecoder"),
@@ -180,11 +209,19 @@ impl Store {
     }
 
     pub fn save(&self, config: &Config) -> Result<()> {
+        self.write_json(&self.config_path, config)
+    }
+
+    pub fn save_history(&self, history: &impl Serialize) -> Result<()> {
+        self.write_json(&self.directory.join("history.json"), history)
+    }
+
+    fn write_json(&self, path: &std::path::Path, data: &impl Serialize) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer_pretty(&mut file, config)?;
+        serde_json::to_writer_pretty(&mut file, data)?;
         file.flush()?;
         file.as_file().sync_all()?;
-        file.persist(&self.config_path)?;
+        file.persist(path)?;
         Ok(())
     }
 }
@@ -205,6 +242,28 @@ mod tests {
             repeat,
             days: [true, true, true, true, true, false, false],
         }
+    }
+
+    #[test]
+    fn today_respects_time_zones_overnight_and_disabled_schedules() {
+        let mut item = schedule(Repeat::Once);
+        let now = "2026-01-07T15:20:00Z".parse().unwrap();
+        assert_eq!(item.today(now, chrono_tz::Asia::Seoul).count(), 1);
+        let later = "2026-01-07T16:00:00Z".parse().unwrap();
+        assert_eq!(item.today(later, chrono_tz::Asia::Seoul).count(), 0);
+        assert_eq!(item.today(later, chrono_tz::America::New_York).count(), 1);
+        item.enabled = false;
+        assert_eq!(item.today(now, chrono_tz::Asia::Seoul).count(), 0);
+    }
+
+    #[test]
+    fn old_config_uses_default_output_and_selected_endpoint_round_trips() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"output":"archive","schedules":[]}"#).unwrap();
+        assert_eq!(config.device_id, None);
+        config.device_id = Some("sound card id".into());
+        let saved: Config = serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(saved.device_id, config.device_id);
     }
 
     #[test]

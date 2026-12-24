@@ -1,0 +1,180 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use chrono::{DateTime, TimeDelta, Utc};
+use uuid::Uuid;
+
+use crate::{audio, clock::Clock, schedule::Config};
+
+const ARM_AHEAD: TimeDelta = TimeDelta::seconds(2);
+const TICK: Duration = Duration::from_millis(40);
+
+pub enum Event {
+    Armed {
+        id: Uuid,
+        title: String,
+        start: DateTime<Utc>,
+    },
+    Finished {
+        id: Uuid,
+        title: String,
+        result: Result<Option<audio::Saved>>,
+    },
+    Skipped {
+        title: String,
+    },
+}
+
+pub struct Engine {
+    pub clock: Arc<Clock>,
+    pub events: mpsc::Receiver<Event>,
+    config: Arc<RwLock<Config>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn start(config: Config) -> Result<Self> {
+        let config = Arc::new(RwLock::new(config));
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(Clock::start()?);
+        let (send, events) = mpsc::channel();
+        let running_config = Arc::clone(&config);
+        let running_stop = Arc::clone(&stop);
+        let running_clock = Arc::clone(&clock);
+        let worker = thread::Builder::new()
+            .name("scheduler".into())
+            .spawn(move || {
+                run(&running_config, &running_clock, &running_stop, &send);
+            })?;
+        Ok(Self {
+            clock,
+            events,
+            config,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn replace(&self, config: &Config) {
+        *self.config.write().unwrap() = config.clone();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run(
+    config: &RwLock<Config>,
+    clock: &Clock,
+    stop: &Arc<AtomicBool>,
+    events: &mpsc::Sender<Event>,
+) {
+    let mut handled = HashMap::<Uuid, DateTime<Utc>>::new();
+    let mut jobs = Vec::<JoinHandle<()>>::new();
+    let mut last_seen = None;
+    let mut tick_at = Instant::now();
+    let mut require_sample_after = None;
+    let lateness = TimeDelta::from_std(audio::MAX_LATE).unwrap();
+    while !stop.load(Ordering::Relaxed) {
+        let tick = Instant::now();
+        if tick.duration_since(tick_at) > Duration::from_secs(2) {
+            require_sample_after = Some(tick);
+            clock.refresh();
+        }
+        tick_at = tick;
+        jobs.retain(|job| !job.is_finished());
+        let status = clock.status();
+        let sample_is_current = status.sample.as_ref().is_some_and(|sample| {
+            require_sample_after.is_none_or(|after| sample.received >= after)
+        });
+        if sample_is_current && let Some(now) = status.now() {
+            let observed = Instant::now();
+            let config = config.read().unwrap();
+            for schedule in config.schedules.iter().filter(|schedule| schedule.enabled) {
+                let seen = handled.get(&schedule.id).copied();
+                let floor = now - lateness;
+                let mut missed_from = last_seen.unwrap_or(floor);
+                if let Some(seen) = seen {
+                    missed_from = missed_from.max(seen + TimeDelta::nanoseconds(1));
+                }
+                if missed_from < floor
+                    && schedule
+                        .next(missed_from)
+                        .is_some_and(|occurrence| occurrence.start < floor)
+                {
+                    let _ = events.send(Event::Skipped {
+                        title: schedule.title.clone(),
+                    });
+                }
+                let earliest =
+                    seen.map_or(floor, |seen| floor.max(seen + TimeDelta::nanoseconds(1)));
+                let Some(occurrence) = schedule
+                    .next(earliest)
+                    .filter(|occurrence| occurrence.start <= now + ARM_AHEAD)
+                else {
+                    continue;
+                };
+                handled.insert(schedule.id, occurrence.start);
+                let offset = occurrence.start - now;
+                let start = if offset < TimeDelta::zero() {
+                    observed - (-offset).to_std().unwrap()
+                } else {
+                    observed + offset.to_std().unwrap()
+                };
+                let duration = (occurrence.end - occurrence.start).to_std().unwrap();
+                let path: PathBuf = schedule.recording_path(&config.output, occurrence);
+                let id = schedule.id;
+                let title = schedule.title.clone();
+                let _ = events.send(Event::Armed {
+                    id,
+                    title: title.clone(),
+                    start: occurrence.start,
+                });
+                let job_stop = Arc::clone(stop);
+                let job_events = events.clone();
+                let job_title = title.clone();
+                match thread::Builder::new()
+                    .name("loopback capture".into())
+                    .spawn(move || {
+                        let result = audio::record(&path, start, duration, &job_stop);
+                        let _ = job_events.send(Event::Finished {
+                            id,
+                            title: job_title,
+                            result,
+                        });
+                    }) {
+                    Ok(job) => jobs.push(job),
+                    Err(error) => {
+                        let _ = events.send(Event::Finished {
+                            id,
+                            title,
+                            result: Err(error.into()),
+                        });
+                    }
+                }
+            }
+            last_seen = Some(now);
+        }
+        thread::sleep(TICK);
+    }
+    for job in jobs {
+        let _ = job.join();
+    }
+}

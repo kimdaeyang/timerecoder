@@ -1,0 +1,254 @@
+use std::{fs, io::Write, path::PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Datelike, Days, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const WEEKDAYS: [Weekday; 7] = [
+    Weekday::Mon,
+    Weekday::Tue,
+    Weekday::Wed,
+    Weekday::Thu,
+    Weekday::Fri,
+    Weekday::Sat,
+    Weekday::Sun,
+];
+pub const DAY_LABELS: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Repeat {
+    Once,
+    Weekly,
+    Biweekly,
+}
+
+impl Repeat {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Once => "한 번",
+            Self::Weekly => "매주",
+            Self::Biweekly => "격주",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Schedule {
+    pub id: Uuid,
+    pub title: String,
+    pub enabled: bool,
+    pub timezone: Tz,
+    pub first_date: NaiveDate,
+    pub start: NaiveTime,
+    pub end: NaiveTime,
+    pub repeat: Repeat,
+    pub days: [bool; 7],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occurrence {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+impl Schedule {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.title.trim().is_empty(), "방송 이름을 입력하세요.");
+        ensure!(self.start != self.end, "시작과 종료 시간은 달라야 합니다.");
+        ensure!(
+            self.repeat == Repeat::Once || self.days.contains(&true),
+            "반복 요일을 하나 이상 선택하세요."
+        );
+        ensure!(
+            self.repeat != Repeat::Once || self.on_date(self.first_date).is_some(),
+            "해당 날짜의 시작 또는 종료 시각이 시간대에 존재하지 않습니다."
+        );
+        let length = self
+            .on_date(self.first_date)
+            .filter(|_| self.repeat == Repeat::Once)
+            .map_or_else(
+                || (self.end - self.start).num_seconds().rem_euclid(86_400),
+                |item| (item.end - item.start).num_seconds(),
+            );
+        ensure!(
+            length <= crate::audio::MAX_WAV_SECONDS,
+            "한 파일에는 약 6시간 12분까지 녹음할 수 있습니다."
+        );
+        Ok(())
+    }
+
+    pub fn on_date(&self, date: NaiveDate) -> Option<Occurrence> {
+        if date < self.first_date {
+            return None;
+        }
+        if self.repeat == Repeat::Once {
+            if date != self.first_date {
+                return None;
+            }
+        } else {
+            if !self.days[date.weekday().num_days_from_monday() as usize] {
+                return None;
+            }
+            // Count calendar weeks from the Monday of the first week.
+            let days_since_monday = (date - self.first_date).num_days()
+                + i64::from(self.first_date.weekday().num_days_from_monday());
+            if self.repeat == Repeat::Biweekly && days_since_monday / 7 % 2 != 0 {
+                return None;
+            }
+        }
+        let end_date = if self.end < self.start {
+            date.succ_opt()?
+        } else {
+            date
+        };
+        let resolve =
+            |date: NaiveDate, time| match self.timezone.from_local_datetime(&date.and_time(time)) {
+                LocalResult::Single(time) => Some(time.to_utc()),
+                LocalResult::Ambiguous(first, second) => Some(first.min(second).to_utc()),
+                LocalResult::None => None,
+            };
+        let start = resolve(date, self.start)?;
+        let end = resolve(end_date, self.end)?;
+        (end > start).then_some(Occurrence { start, end })
+    }
+
+    pub fn next(&self, at_or_after: DateTime<Utc>) -> Option<Occurrence> {
+        let local_date = at_or_after.with_timezone(&self.timezone).date_naive();
+        let first = local_date.max(self.first_date);
+        (0..=28)
+            .filter_map(|days| first.checked_add_days(Days::new(days)))
+            .filter_map(|date| self.on_date(date))
+            .find(|occurrence| occurrence.start >= at_or_after)
+    }
+
+    pub fn recording_path(&self, root: &std::path::Path, occurrence: Occurrence) -> PathBuf {
+        let title = self
+            .title
+            .chars()
+            .map(|c| {
+                if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .take(50)
+            .collect::<String>();
+        let folder = format!("{} - {}", self.id.simple(), title.trim_matches(['.', ' ']));
+        let local_time = occurrence.start.with_timezone(&self.timezone);
+        root.join(folder)
+            .join(format!("{}.wav", local_time.format("%Y-%m-%d_%H%M%S_%z")))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    pub output: PathBuf,
+    pub schedules: Vec<Schedule>,
+}
+
+pub struct Store {
+    config_path: PathBuf,
+    pub directory: PathBuf,
+    _instance: fs::File,
+}
+
+impl Store {
+    pub fn open() -> Result<(Self, Config)> {
+        let directory = dirs::data_local_dir()
+            .context("Windows 사용자 데이터 폴더를 찾을 수 없습니다.")?
+            .join("timerecoder");
+        fs::create_dir_all(&directory)?;
+        let instance = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("app.lock"))?;
+        instance
+            .try_lock()
+            .context("timerecoder가 이미 실행 중이거나 앱 데이터를 잠글 수 없습니다.")?;
+        let store = Self {
+            config_path: directory.join("config.json"),
+            directory,
+            _instance: instance,
+        };
+        let config = match fs::read(&store.config_path) {
+            Ok(data) => serde_json::from_slice(&data).context("config.json을 읽을 수 없습니다.")?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Config {
+                output: dirs::audio_dir()
+                    .unwrap_or_else(|| store.directory.clone())
+                    .join("timerecoder"),
+                schedules: Vec::new(),
+            },
+            Err(err) => return Err(err.into()),
+        };
+        Ok((store, config))
+    }
+
+    pub fn save(&self, config: &Config) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        serde_json::to_writer_pretty(&mut file, config)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist(&self.config_path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schedule(repeat: Repeat) -> Schedule {
+        Schedule {
+            id: Uuid::nil(),
+            title: "방송".into(),
+            enabled: true,
+            timezone: chrono_tz::Asia::Seoul,
+            first_date: "2026-01-07".parse().unwrap(),
+            start: "23:30:00".parse().unwrap(),
+            end: "00:30:00".parse().unwrap(),
+            repeat,
+            days: [true, true, true, true, true, false, false],
+        }
+    }
+
+    #[test]
+    fn weekdays_and_overnight_follow_local_calendar() {
+        let schedule = schedule(Repeat::Weekly);
+        let friday = schedule.on_date("2026-01-09".parse().unwrap()).unwrap();
+        assert_eq!(friday.start.to_rfc3339(), "2026-01-09T14:30:00+00:00");
+        assert_eq!(friday.end.to_rfc3339(), "2026-01-09T15:30:00+00:00");
+        assert!(schedule.on_date("2026-01-10".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn biweekly_uses_monday_boundary_and_honors_first_date() {
+        let schedule = schedule(Repeat::Biweekly);
+        assert!(schedule.on_date("2026-01-05".parse().unwrap()).is_none());
+        assert!(schedule.on_date("2026-01-09".parse().unwrap()).is_some());
+        assert!(schedule.on_date("2026-01-14".parse().unwrap()).is_none());
+        let at = "2026-01-10T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            schedule.next(at).unwrap().start.to_rfc3339(),
+            "2026-01-19T14:30:00+00:00"
+        );
+    }
+
+    #[test]
+    fn daylight_saving_uses_earlier_fold_and_skips_gap() {
+        let mut schedule = schedule(Repeat::Weekly);
+        schedule.timezone = chrono_tz::America::New_York;
+        schedule.days = [false, false, false, false, false, false, true];
+        schedule.start = "02:30:00".parse().unwrap();
+        schedule.end = "03:30:00".parse().unwrap();
+        assert!(schedule.on_date("2026-03-08".parse().unwrap()).is_none());
+        schedule.start = "01:30:00".parse().unwrap();
+        let occurrence = schedule.on_date("2026-11-01".parse().unwrap()).unwrap();
+        assert_eq!(occurrence.start.to_rfc3339(), "2026-11-01T05:30:00+00:00");
+        assert_eq!(occurrence.end.to_rfc3339(), "2026-11-01T08:30:00+00:00");
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "timerecoder"
+version = "0.1.0"
+edition = "2024"
+description = "Windows scheduled audio recorder and trimmer"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+dirs = "6"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
+getrandom = "0.4"
+hound = "3.5"
+iana-time-zone = "0.1"
+rfd = { version = "0.17", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+wasapi = "0.28"
+windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }

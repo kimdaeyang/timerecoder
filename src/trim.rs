@@ -10,12 +10,13 @@ use hound::{Sample, SampleFormat, WavReader, WavWriter};
 
 use crate::audio::ffmpeg;
 
-const BINS: usize = 720;
+const PEAK_LIMIT: usize = 4_000_000;
 // Measure MP3 selections in samples at the waveform's display rate.
 const PREVIEW_RATE: u32 = 8_000;
 
 pub struct Waveform {
     pub peaks: Vec<(f32, f32)>,
+    pub stride: u32,
     pub frames: u32,
     pub rate: u32,
 }
@@ -46,11 +47,14 @@ pub fn waveform(path: &Path) -> Result<Waveform> {
         frames > 0 && spec.sample_rate > 0,
         "편집할 오디오가 없습니다."
     );
-    let bins = BINS.min(frames as usize);
+    let stride = (spec.sample_rate / 500)
+        .max(1)
+        .max(frames.div_ceil(PEAK_LIMIT as u32));
+    let bins = frames.div_ceil(stride) as usize;
     let channels = usize::from(spec.channels);
     let mut peaks = vec![(0_f32, 0_f32); bins];
     let mut add = |index: usize, amplitude: f32| {
-        let bin = index / channels * bins / frames as usize;
+        let bin = index / channels / stride as usize;
         let cell = &mut peaks[bin];
         cell.0 = cell.0.min(amplitude);
         cell.1 = cell.1.max(amplitude);
@@ -71,6 +75,7 @@ pub fn waveform(path: &Path) -> Result<Waveform> {
     Ok(Waveform {
         peaks,
         frames,
+        stride,
         rate: spec.sample_rate,
     })
 }
@@ -81,14 +86,13 @@ fn is_mp3(path: &Path) -> bool {
 }
 
 fn mp3_waveform(path: &Path) -> Result<Waveform> {
-    // Reduce to 100 ms peaks as we decode, so even a full day fits in memory.
     let mut decoder = ffmpeg()
         .arg("-i")
         .arg(path)
         .args([
             "-vn",
             "-ac",
-            "1",
+            "2",
             "-ar",
             &PREVIEW_RATE.to_string(),
             "-f",
@@ -100,27 +104,41 @@ fn mp3_waveform(path: &Path) -> Result<Waveform> {
         .spawn()
         .context("MP3를 열려면 PATH에 등록된 FFmpeg가 필요합니다.")?;
     let mut stream = decoder.stdout.take().unwrap();
-    let mut block = Vec::with_capacity(PREVIEW_RATE as usize / 5);
-    let mut groups = Vec::new();
+    // A peak covers 2 ms initially. Merge adjacent bins only for very long files.
+    let mut stride = PREVIEW_RATE / 500;
+    let mut peaks: Vec<(f32, f32)> = Vec::new();
     let mut frames = 0_u32;
+    let mut block = Vec::with_capacity(32768);
     let read = loop {
         block.clear();
-        match (&mut stream)
-            .take(u64::from(PREVIEW_RATE) / 5)
-            .read_to_end(&mut block)
-        {
+        match (&mut stream).take(32768).read_to_end(&mut block) {
             Ok(0) => break Ok(()),
             Err(err) => break Err(err),
             Ok(_) => {}
         }
-        let mut peak = (0.0_f32, 0.0_f32);
-        for pair in block.as_chunks::<2>().0 {
-            let value = f32::from(i16::from_le_bytes(*pair)) / 32768.0;
-            peak.0 = peak.0.min(value);
-            peak.1 = peak.1.max(value);
+        if block.len() % 4 != 0 {
+            break Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
         }
-        frames += (block.len() / 2) as u32;
-        groups.push(peak);
+        for frame in block.as_chunks::<4>().0 {
+            if frames.is_multiple_of(stride) {
+                if peaks.len() == PEAK_LIMIT {
+                    for i in 0..PEAK_LIMIT / 2 {
+                        let (a, b) = (peaks[i * 2], peaks[i * 2 + 1]);
+                        peaks[i] = (a.0.min(b.0), a.1.max(b.1));
+                    }
+                    peaks.truncate(PEAK_LIMIT / 2);
+                    stride *= 2;
+                }
+                peaks.push((0.0, 0.0));
+            }
+            let cell = peaks.last_mut().unwrap();
+            for bytes in frame.as_chunks::<2>().0 {
+                let sample = f32::from(i16::from_le_bytes(*bytes)) / 32768.0;
+                cell.0 = cell.0.min(sample);
+                cell.1 = cell.1.max(sample);
+            }
+            frames += 1;
+        }
     };
     drop(stream);
     let status = decoder.wait()?;
@@ -129,16 +147,10 @@ fn mp3_waveform(path: &Path) -> Result<Waveform> {
         status.success() && frames > 0,
         "MP3 오디오를 읽을 수 없습니다."
     );
-    let bins = BINS.min(groups.len());
-    let mut peaks = vec![(0.0_f32, 0.0_f32); bins];
-    for (index, &(low, high)) in groups.iter().enumerate() {
-        let bin = &mut peaks[index * bins / groups.len()];
-        bin.0 = bin.0.min(low);
-        bin.1 = bin.1.max(high);
-    }
     Ok(Waveform {
         peaks,
         frames,
+        stride,
         rate: PREVIEW_RATE,
     })
 }

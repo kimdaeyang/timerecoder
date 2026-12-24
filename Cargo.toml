@@ -1,6 +1,6 @@
 [package]
 name = "timerecoder"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Windows scheduled audio recorder and trimmer"
 
@@ -21,3 +21,4 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 ureq = "3"
 wasapi = "0.28"
 windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }
+cpal = "0.15.3"

@@ -42,6 +42,7 @@ pub enum Event {
 pub struct Engine {
     pub studio: studio::Sync,
     pub clock: Arc<Clock>,
+    pub recording: Arc<AtomicBool>,
     pub events: mpsc::Receiver<Event>,
     config: Arc<RwLock<Config>>,
     stop: Arc<AtomicBool>,
@@ -49,34 +50,45 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(config: Config, directory: PathBuf) -> Result<Self> {
+    pub fn start(config: Config, directory: PathBuf, preview: bool) -> Result<Self> {
         let config = Arc::new(RwLock::new(config));
         let stop = Arc::new(AtomicBool::new(false));
         let clock = Arc::new(Clock::start()?);
         let studio = studio::Sync::start(config.read().unwrap().medium, directory, clock.clone())?;
         let schedules = studio.snapshot.clone();
+        let recording = Arc::new(AtomicBool::new(false));
+        let busy = recording.clone();
         let (send, events) = mpsc::channel();
         let running_config = Arc::clone(&config);
         let running_stop = Arc::clone(&stop);
         let running_clock = Arc::clone(&clock);
-        let worker = thread::Builder::new()
-            .name("scheduler".into())
-            .spawn(move || {
-                run(
-                    &running_config,
-                    &schedules,
-                    &running_clock,
-                    &running_stop,
-                    &send,
-                );
-            })?;
+        // Preview never starts the job dispatcher, even with a live studio feed.
+        let worker = if preview {
+            None
+        } else {
+            Some(
+                thread::Builder::new()
+                    .name("scheduler".into())
+                    .spawn(move || {
+                        run(
+                            &running_config,
+                            &schedules,
+                            &running_clock,
+                            &running_stop,
+                            &busy,
+                            &send,
+                        );
+                    })?,
+            )
+        };
         Ok(Self {
             studio,
             clock,
             events,
+            recording,
             config,
             stop,
-            worker: Some(worker),
+            worker,
         })
     }
 
@@ -107,6 +119,7 @@ fn run(
     studio: &RwLock<studio::Snapshot>,
     clock: &Clock,
     stop: &Arc<AtomicBool>,
+    busy: &AtomicBool,
     events: &mpsc::Sender<Event>,
 ) {
     let mut handled = HashMap::<Uuid, DateTime<Utc>>::new();
@@ -123,6 +136,9 @@ fn run(
         }
         tick_at = tick;
         jobs.retain(|job| !job.is_finished());
+        if jobs.is_empty() {
+            busy.store(false, Ordering::Release);
+        }
         let status = clock.status();
         let sample_is_current = status.sample.as_ref().is_some_and(|sample| {
             require_sample_after.is_none_or(|after| sample.received >= after)
@@ -176,6 +192,7 @@ fn run(
                     device_id: config.device_id.clone(),
                     peak: Arc::new(audio::Peak::default()),
                 };
+                busy.store(true, Ordering::Release);
                 let _ = events.send(Event::Armed {
                     id,
                     title: title.clone(),
@@ -212,5 +229,25 @@ fn run(
     }
     for job in jobs {
         let _ = job.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_has_no_scheduler_even_after_config_updates() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (_, config) = crate::schedule::Store::open_in(directory.path().to_owned())?;
+        let engine = Engine::start(config.clone(), directory.path().to_owned(), true)?;
+        assert!(engine.worker.is_none());
+        engine.replace(&config);
+        assert!(engine.worker.is_none());
+        assert!(matches!(
+            engine.events.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        Ok(())
     }
 }

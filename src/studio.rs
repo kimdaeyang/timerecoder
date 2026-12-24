@@ -362,6 +362,7 @@ mod tests {
             ..Snapshot::default()
         };
         let mut config = Config {
+            owl: false,
             medium: None,
             device_id: None,
             output: PathBuf::new(),

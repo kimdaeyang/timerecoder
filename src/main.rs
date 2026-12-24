@@ -3,21 +3,37 @@
 mod app;
 mod audio;
 mod clock;
+mod editor;
 mod engine;
+mod playback;
 mod schedule;
 mod studio;
+mod theme;
 mod trim;
 
 fn main() -> eframe::Result {
+    let preview = std::env::args_os().any(|s| s == "--preview")
+        || std::env::current_exe().is_ok_and(|exe| {
+            exe.file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("timerecoder-preview"))
+        });
     eframe::run_native(
-        "timerecoder",
+        if preview {
+            concat!(
+                "timerecoder ",
+                env!("CARGO_PKG_VERSION"),
+                " · 미리보기 (녹음 꺼짐)"
+            )
+        } else {
+            "timerecoder"
+        },
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([940.0, 700.0])
                 .with_min_inner_size([700.0, 530.0]),
             ..Default::default()
         },
-        Box::new(|context| Ok(Box::new(app::RecorderApp::new(context)))),
+        Box::new(move |context| Ok(Box::new(app::RecorderApp::new(context, preview)))),
     )
 }
 

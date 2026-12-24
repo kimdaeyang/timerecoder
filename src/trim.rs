@@ -1,12 +1,18 @@
 use std::{
-    fs::File, io::BufWriter, os::windows::process::CommandExt, path::Path, process::Command,
+    fs::File,
+    io::{BufWriter, Read},
+    path::Path,
+    process::Stdio,
 };
 
 use anyhow::{Context, Result, ensure};
 use hound::{Sample, SampleFormat, WavReader, WavWriter};
 
+use crate::audio::ffmpeg;
+
 const BINS: usize = 720;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+// Measure MP3 selections in samples at the waveform's display rate.
+const PREVIEW_RATE: u32 = 8_000;
 
 pub struct Waveform {
     pub peaks: Vec<(f32, f32)>,
@@ -30,6 +36,9 @@ impl Format {
 }
 
 pub fn waveform(path: &Path) -> Result<Waveform> {
+    if is_mp3(path) {
+        return mp3_waveform(path);
+    }
     let mut reader = WavReader::open(path).context("WAV 파일을 열 수 없습니다.")?;
     let spec = reader.spec();
     let frames = reader.duration();
@@ -66,21 +75,99 @@ pub fn waveform(path: &Path) -> Result<Waveform> {
     })
 }
 
+fn is_mp3(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+}
+
+fn mp3_waveform(path: &Path) -> Result<Waveform> {
+    // Reduce to 100 ms peaks as we decode, so even a full day fits in memory.
+    let mut decoder = ffmpeg()
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            &PREVIEW_RATE.to_string(),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("MP3를 열려면 PATH에 등록된 FFmpeg가 필요합니다.")?;
+    let mut stream = decoder.stdout.take().unwrap();
+    let mut block = Vec::with_capacity(PREVIEW_RATE as usize / 5);
+    let mut groups = Vec::new();
+    let mut frames = 0_u32;
+    let read = loop {
+        block.clear();
+        match (&mut stream)
+            .take(u64::from(PREVIEW_RATE) / 5)
+            .read_to_end(&mut block)
+        {
+            Ok(0) => break Ok(()),
+            Err(err) => break Err(err),
+            Ok(_) => {}
+        }
+        let mut peak = (0.0_f32, 0.0_f32);
+        for pair in block.as_chunks::<2>().0 {
+            let value = f32::from(i16::from_le_bytes(*pair)) / 32768.0;
+            peak.0 = peak.0.min(value);
+            peak.1 = peak.1.max(value);
+        }
+        frames += (block.len() / 2) as u32;
+        groups.push(peak);
+    };
+    drop(stream);
+    let status = decoder.wait()?;
+    read?;
+    ensure!(
+        status.success() && frames > 0,
+        "MP3 오디오를 읽을 수 없습니다."
+    );
+    let bins = BINS.min(groups.len());
+    let mut peaks = vec![(0.0_f32, 0.0_f32); bins];
+    for (index, &(low, high)) in groups.iter().enumerate() {
+        let bin = &mut peaks[index * bins / groups.len()];
+        bin.0 = bin.0.min(low);
+        bin.1 = bin.1.max(high);
+    }
+    Ok(Waveform {
+        peaks,
+        frames,
+        rate: PREVIEW_RATE,
+    })
+}
+
 pub fn export(source: &Path, target: &Path, first: u32, last: u32, format: Format) -> Result<()> {
     ensure!(
         !target.try_exists()?,
         "같은 이름의 파일이 있습니다. 다른 이름으로 저장하세요."
     );
     let parent = target.parent().context("내보낼 폴더를 찾을 수 없습니다.")?;
+    ensure!(first < last, "남길 구간을 확인하세요.");
+    if is_mp3(source) {
+        let mut command = ffmpeg();
+        let seconds = |frames: u32| (f64::from(frames) / f64::from(PREVIEW_RATE)).to_string();
+        command
+            .arg("-ss")
+            .arg(seconds(first))
+            .arg("-i")
+            .arg(source)
+            .arg("-t")
+            .arg(seconds(last - first));
+        return transcode(command, target, format);
+    }
     let mut wav = tempfile::Builder::new()
         .suffix(".wav")
         .tempfile_in(parent)?;
     let mut reader = WavReader::open(source).context("원본 WAV를 열 수 없습니다.")?;
     let spec = reader.spec();
-    ensure!(
-        first < last && last <= reader.duration(),
-        "잘라낼 구간을 확인하세요."
-    );
+    ensure!(last <= reader.duration(), "남길 구간을 확인하세요.");
     reader.seek(first)?;
     let mut writer = WavWriter::new(BufWriter::new(wav.as_file_mut()), spec)?;
     let count = (last - first) as usize * usize::from(spec.channels);
@@ -95,31 +182,29 @@ pub fn export(source: &Path, target: &Path, first: u32, last: u32, format: Forma
         return Ok(());
     }
 
+    let mut command = ffmpeg();
+    command.arg("-i").arg(wav.path());
+    transcode(command, target, format)
+}
+
+fn transcode(mut command: std::process::Command, target: &Path, format: Format) -> Result<()> {
+    let parent = target.parent().context("내보낼 폴더를 찾을 수 없습니다.")?;
     let encoded = tempfile::Builder::new()
-        .suffix(".mp3")
+        .suffix(&format!(".{}", format.extension()))
         .tempfile_in(parent)?
         .into_temp_path();
-    let process = Command::new("ffmpeg")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(wav.path())
-        .args([
-            "-vn",
-            "-c:a",
-            "libmp3lame",
-            "-ar",
-            "44100",
-            "-b:a",
-            "96k",
-            "-f",
-            "mp3",
-        ])
+    command.args(["-vn", "-y"]);
+    match format {
+        Format::Mp3 => command.args(["-c:a", "libmp3lame", "-ar", "44100", "-b:a", "96k"]),
+        Format::Wav => command.args(["-c:a", "pcm_s16le"]),
+    };
+    let process = command
         .arg(&encoded)
         .output()
-        .context("MP3 내보내기에는 PATH에 등록된 FFmpeg가 필요합니다.")?;
+        .context("내보내기에는 PATH에 등록된 FFmpeg가 필요합니다.")?;
     ensure!(
         process.status.success(),
-        "FFmpeg가 MP3를 만들지 못했습니다. {}",
+        "FFmpeg가 편집본을 만들지 못했습니다. {}",
         String::from_utf8_lossy(&process.stderr).trim()
     );
     File::options().write(true).open(&encoded)?.sync_all()?;
@@ -144,6 +229,7 @@ fn copy<T: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn copies_only_the_selected_stereo_frames_and_preserves_the_source() {

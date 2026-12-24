@@ -17,6 +17,7 @@ use eframe::egui::{
 use uuid::Uuid;
 
 use crate::{
+    audio,
     clock::Status,
     engine::{Engine, Event},
     schedule::{Config, DAY_LABELS, Repeat, Schedule, Store, WEEKDAYS},
@@ -40,6 +41,7 @@ pub struct RecorderApp {
 }
 
 struct State {
+    encoder_ready: bool,
     store: Store,
     config: Config,
     engine: Engine,
@@ -176,6 +178,7 @@ impl State {
             .unwrap_or(chrono_tz::Asia::Seoul);
         let engine = Engine::start(config.clone())?;
         Ok(Self {
+            encoder_ready: audio::encoder_available(),
             store,
             config,
             engine,
@@ -312,6 +315,10 @@ impl State {
                     });
                 });
                 ui.label(RichText::new("녹음 소스 · Windows 기본 출력 장치").color(MUTED));
+                ui.label(RichText::new("방송본 보관 · MP3 · 48 kHz 스테레오 · 128 kbps").color(MUTED));
+                if !self.encoder_ready {
+                    ui.colored_label(WARNING, "MP3 녹음 불가 · libmp3lame을 지원하는 FFmpeg를 PATH에 설치한 뒤 앱을 다시 실행하세요.");
+                }
                 ui.add_space(8.0);
                 if self.config.schedules.is_empty() {
                     ui.label("등록한 예약이 없습니다.");
@@ -576,10 +583,10 @@ impl State {
             ui.horizontal(|ui| {
                 ui.heading("구간 편집");
                 if ui
-                    .add_enabled(self.edit_job.is_none(), egui::Button::new("WAV 열기"))
+                    .add_enabled(self.edit_job.is_none(), egui::Button::new("MP3 / WAV 열기"))
                     .clicked()
                     && let Some(file) = rfd::FileDialog::new()
-                        .add_filter("WAV", &["wav"])
+                        .add_filter("MP3 / WAV", &["mp3", "wav"])
                         .set_directory(&self.config.output)
                         .pick_file()
                 {
@@ -591,7 +598,7 @@ impl State {
                 }
             });
             let Some(editor) = &mut self.editor else {
-                ui.label("녹음한 WAV를 열고 남길 시작점과 끝점을 선택하세요.");
+                ui.label("MP3 또는 WAV를 열고 남길 시작점과 끝점을 선택하세요. 편집본은 새 파일로 저장합니다.");
                 return;
             };
             ui.label(RichText::new(editor.path.display().to_string()).color(MUTED));
@@ -676,7 +683,7 @@ impl State {
                     match result {
                         Ok(Some(saved)) => Notice {
                             text: saved.warning.clone().map_or_else(
-                                || format!("{title} · 저장 완료"),
+                                || format!("{title} · MP3 보관 완료"),
                                 |warning| format!("{title} · {warning}"),
                             ),
                             warning: saved.warning.is_some(),

@@ -1,14 +1,15 @@
 use std::{
     fs,
-    io::BufWriter,
+    io::{BufWriter, Write},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use hound::{SampleFormat, WavSpec, WavWriter};
 use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
@@ -19,8 +20,6 @@ const HNS_PER_SEC: i128 = 10_000_000;
 const POLL: Duration = Duration::from_millis(8);
 const DRAIN: Duration = Duration::from_millis(150);
 pub const MAX_LATE: Duration = Duration::from_secs(1);
-pub const MAX_WAV_SECONDS: i64 =
-    (u32::MAX as i64 - 64) / (SAMPLE_RATE as i64 * BYTES_PER_FRAME as i64);
 
 pub struct Saved {
     pub path: PathBuf,
@@ -50,48 +49,120 @@ pub fn record(
     }
     let dir = path.parent().context("녹음 폴더를 찾을 수 없습니다.")?;
     fs::create_dir_all(dir)?;
-    let mut file = tempfile::Builder::new()
-        .prefix(".recording-")
-        .suffix(".wav.part")
-        .tempfile_in(dir)?;
-    let mut output = WavWriter::new(
-        BufWriter::new(file.as_file_mut()),
-        WavSpec {
-            channels: CHANNELS,
-            sample_rate: SAMPLE_RATE,
-            bits_per_sample: 16,
-            sample_format: SampleFormat::Int,
-        },
-    )?;
+    encode(path, |output, state| {
+        capture(output, start, duration, stop, state)
+    })
+}
 
-    let mut captured = CaptureState::default();
-    let result = capture(&mut output, start, duration, stop, &mut captured);
+pub fn ffmpeg() -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
+        .creation_flags(0x0800_0000)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    command
+}
+
+pub fn encoder_available() -> bool {
+    ffmpeg().arg("-encoders").output().is_ok_and(|output| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .any(|name| name == "libmp3lame")
+    })
+}
+
+fn encode(
+    path: &Path,
+    collect: impl FnOnce(&mut dyn Write, &mut CaptureState) -> Result<bool>,
+) -> Result<Option<Saved>> {
+    let dir = path.parent().context("녹음 폴더를 찾을 수 없습니다.")?;
+    let part = tempfile::Builder::new()
+        .prefix(&format!(
+            "{}_",
+            path.file_stem().unwrap_or_default().to_string_lossy()
+        ))
+        .suffix(".mp3.part")
+        .tempfile_in(dir)?
+        .into_temp_path();
+    let mut child = ffmpeg()
+        .args([
+            "-y",
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            "-f",
+            "mp3",
+        ])
+        .arg(&part)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("MP3 녹음에 필요한 FFmpeg를 실행할 수 없습니다. PATH를 확인하세요.")?;
+    let mut state = CaptureState::default();
+    let mut output = BufWriter::with_capacity(32 * 1024, child.stdin.take().unwrap());
+    let result = collect(&mut output, &mut state);
+    let flush = output.flush();
+    drop(output); // EOF lets the encoder finish its last frame and update the MP3 header.
+    let status = child.wait();
+    if state.frames == 0 {
+        result?;
+        return Ok(None);
+    }
+    let finalized = || -> Result<()> {
+        flush?;
+        let status = status?;
+        ensure!(
+            status.success(),
+            "FFmpeg 종료 코드 {status} · 디스크 여유 공간과 libmp3lame을 확인하세요."
+        );
+        let file = fs::File::options().write(true).open(&part)?;
+        ensure!(file.metadata()?.len() > 0, "MP3 파일이 비어 있습니다.");
+        file.sync_all()?;
+        Ok(())
+    };
+    if let Err(error) = finalized() {
+        let path = part.keep()?;
+        return Err(error.context(format!(
+            "MP3 마무리 실패 · 임시 파일 확인 필요 · {}",
+            path.display()
+        )));
+    }
     let warning = match &result {
-        Ok(true) if !captured.signal => {
+        Ok(true) if !state.signal => {
             Some("기본 출력 장치에서 들리는 신호가 없어 무음으로 저장했습니다.".to_owned())
         }
         Ok(true) => None,
-        Ok(false) | Err(_) if captured.frames == 0 => return result.map(|_| None),
         Ok(false) => Some("녹음이 중단되어 수집된 부분만 저장했습니다.".to_owned()),
         Err(error) => Some(format!("녹음 오류로 수집된 부분만 저장했습니다. {error:#}")),
     };
-    let partial = !matches!(result, Ok(true));
-    output.finalize()?;
-    file.as_file().sync_all()?;
-    let path = if partial {
-        let stem = path
-            .file_stem()
-            .context("녹음 파일명을 확인하세요.")?
-            .to_string_lossy();
+    let target = if matches!(result, Ok(true)) {
+        path.to_owned()
+    } else {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         path.with_file_name(format!(
-            "{stem}_partial_{}.wav",
+            "{stem}_partial_{}.mp3",
             uuid::Uuid::new_v4().simple()
         ))
-    } else {
-        path.to_owned()
     };
-    file.persist_noclobber(&path)?;
-    Ok(Some(Saved { path, warning }))
+    if let Err(error) = part.persist_noclobber(&target) {
+        let path = error.path.keep()?;
+        return Err(error.error)
+            .with_context(|| format!("MP3 저장 실패 · 임시 파일 {}", path.display()));
+    }
+    Ok(Some(Saved {
+        path: target,
+        warning,
+    }))
 }
 
 #[derive(Default)]
@@ -102,7 +173,7 @@ struct CaptureState {
 }
 
 fn capture(
-    output: &mut WavWriter<BufWriter<&mut fs::File>>,
+    output: &mut dyn Write,
     start: Instant,
     duration: Duration,
     stop: &AtomicBool,
@@ -115,10 +186,7 @@ fn capture(
     let start_hns = qpc_at(start)?;
     let end = start + duration;
     let limit = frames_at(duration.as_nanos() as i128 / 100);
-    ensure!(
-        limit > 0 && limit as u64 * BYTES_PER_FRAME as u64 <= u64::from(u32::MAX) - 64,
-        "녹음 길이가 WAV 용량 제한을 벗어났습니다."
-    );
+    ensure!(limit > 0, "녹음 길이를 확인하세요.");
     if stop.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -173,11 +241,7 @@ fn capture(
             let to = (last - packet_start) as usize * BYTES_PER_FRAME;
             let bytes = &packet[from..to];
             state.signal |= bytes.iter().any(|byte| *byte != 0);
-            let mut writer = output.get_i16_writer((bytes.len() / 2) as u32);
-            for pair in bytes.as_chunks::<2>().0 {
-                writer.write_sample(i16::from_le_bytes(*pair));
-            }
-            writer.flush()?;
+            output.write_all(bytes)?;
             state.frames = last;
         }
         if now >= end + DRAIN || state.frames == limit {
@@ -221,15 +285,11 @@ fn prepare_loopback() -> Result<AudioClient> {
     Ok(client)
 }
 
-fn write_silence(output: &mut WavWriter<BufWriter<&mut fs::File>>, mut frames: i64) -> Result<()> {
+fn write_silence(output: &mut dyn Write, mut frames: i64) -> Result<()> {
+    const EMPTY: [u8; 16_384] = [0; 16_384];
     while frames > 0 {
-        let block = frames.min(i64::from(SAMPLE_RATE));
-        let count = block as u32 * u32::from(CHANNELS);
-        let mut writer = output.get_i16_writer(count);
-        for _ in 0..count {
-            writer.write_sample(0);
-        }
-        writer.flush()?;
+        let block = frames.min((EMPTY.len() / BYTES_PER_FRAME) as i64);
+        output.write_all(&EMPTY[..block as usize * BYTES_PER_FRAME])?;
         frames -= block;
     }
     Ok(())
@@ -262,6 +322,82 @@ fn qpc_at(target: Instant) -> Result<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    fn archives_stereo_mp3_and_edits_a_copy_without_replacing_the_original() -> Result<()> {
+        use crate::trim::{self, Format};
+        assert!(encoder_available());
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("아침 방송.mp3");
+        let saved = encode(&target, |output, state| {
+            write_silence(output, i64::from(SAMPLE_RATE) * 2)?;
+            state.frames = i64::from(SAMPLE_RATE) * 2;
+            Ok(true)
+        })?
+        .unwrap();
+        assert_eq!(saved.path, target);
+        assert!(saved.warning.is_some());
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        let info = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,sample_rate,bit_rate,channels",
+                "-of",
+                "json",
+            ])
+            .arg(&target)
+            .output()?;
+        ensure!(
+            info.status.success(),
+            "{}",
+            String::from_utf8_lossy(&info.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&info.stdout)?;
+        let stream = &metadata["streams"][0];
+        assert_eq!(stream["codec_name"], "mp3");
+        assert_eq!(stream["sample_rate"], "48000");
+        assert_eq!(stream["channels"], 2);
+        assert_eq!(stream["bit_rate"], "128000");
+
+        let original = fs::read(&target)?;
+        let waveform = trim::waveform(&target)?;
+        assert_eq!(waveform.frames, 2 * waveform.rate);
+        for format in [Format::Mp3, Format::Wav] {
+            let copy = dir.path().join("편집본").with_extension(format.extension());
+            trim::export(
+                &target,
+                &copy,
+                waveform.rate / 2,
+                waveform.rate * 3 / 2,
+                format,
+            )?;
+            let trimmed = trim::waveform(&copy)?;
+            assert_eq!(trimmed.frames, trimmed.rate);
+        }
+        assert_eq!(fs::read(&target)?, original);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg on PATH"]
+    fn interrupted_broadcast_is_marked_partial() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let target = folder.path().join("broadcast.mp3");
+        let saved = encode(&target, |output, state| {
+            write_silence(output, 48_000)?;
+            state.frames = 48_000;
+            Ok(false)
+        })?
+        .unwrap();
+        assert!(!target.exists());
+        assert!(saved.path.exists() && saved.path.to_string_lossy().contains("_partial_"));
+        assert_eq!(saved.path.extension().unwrap(), "mp3");
+        assert!(saved.warning.is_some());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a Windows playback endpoint"]

@@ -65,17 +65,6 @@ impl Schedule {
             self.repeat != Repeat::Once || self.on_date(self.first_date).is_some(),
             "해당 날짜의 시작 또는 종료 시각이 시간대에 존재하지 않습니다."
         );
-        let length = self
-            .on_date(self.first_date)
-            .filter(|_| self.repeat == Repeat::Once)
-            .map_or_else(
-                || (self.end - self.start).num_seconds().rem_euclid(86_400),
-                |item| (item.end - item.start).num_seconds(),
-            );
-        ensure!(
-            length <= crate::audio::MAX_WAV_SECONDS,
-            "한 파일에는 약 6시간 12분까지 녹음할 수 있습니다."
-        );
         Ok(())
     }
 
@@ -139,7 +128,7 @@ impl Schedule {
         let folder = format!("{} - {}", self.id.simple(), title.trim_matches(['.', ' ']));
         let local_time = occurrence.start.with_timezone(&self.timezone);
         root.join(folder)
-            .join(format!("{}.wav", local_time.format("%Y-%m-%d_%H%M%S_%z")))
+            .join(format!("{}.mp3", local_time.format("%Y-%m-%d_%H%M%S_%z")))
     }
 }
 
@@ -214,6 +203,19 @@ mod tests {
             repeat,
             days: [true, true, true, true, true, false, false],
         }
+    }
+
+    #[test]
+    fn long_broadcasts_use_an_mp3_path_with_the_local_offset() {
+        let mut item = schedule(Repeat::Once);
+        item.start = "01:00:00".parse().unwrap();
+        item.end = "13:00:00".parse().unwrap();
+        item.validate().unwrap();
+        let occurrence = item.on_date(item.first_date).unwrap();
+        assert!(
+            item.recording_path(std::path::Path::new("archive"), occurrence)
+                .ends_with("2026-01-07_010000_+0900.mp3")
+        );
     }
 
     #[test]

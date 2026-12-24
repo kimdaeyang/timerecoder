@@ -314,7 +314,7 @@ mod tests {
         }
         writer.finalize()?;
         let target = dir.path().join("archive.mp3");
-        crate::trim::export(&wav, &target, 0, 6 * 48_000, crate::trim::Format::Mp3)?;
+        crate::trim::export(&wav, &target, 0, 6 * 48_000)?;
         for file in [&wav, &target] {
             let player = Playback::start(file, 3.0, 3.5, Arc::default())?;
             let deadline = std::time::Instant::now() + Duration::from_secs(5);

@@ -14,7 +14,7 @@ use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
-use crate::{audio, clock::Clock, schedule::Config, studio};
+use crate::{audio, auth::GoogleAuth, clock::Clock, schedule::Config, studio};
 
 const ARM_AHEAD: TimeDelta = TimeDelta::seconds(2);
 const TICK: Duration = Duration::from_millis(40);
@@ -50,11 +50,17 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(config: Config, directory: PathBuf, preview: bool) -> Result<Self> {
+    pub fn start(
+        config: Config,
+        directory: PathBuf,
+        preview: bool,
+        auth: GoogleAuth,
+    ) -> Result<Self> {
         let config = Arc::new(RwLock::new(config));
         let stop = Arc::new(AtomicBool::new(false));
         let clock = Arc::new(Clock::start()?);
-        let studio = studio::Sync::start(config.read().unwrap().medium, directory, clock.clone())?;
+        let studio =
+            studio::Sync::start(config.read().unwrap().medium, directory, clock.clone(), auth)?;
         let schedules = studio.snapshot.clone();
         let recording = Arc::new(AtomicBool::new(false));
         let busy = recording.clone();
@@ -240,7 +246,12 @@ mod tests {
     fn preview_has_no_scheduler_even_after_config_updates() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let (_, config) = crate::schedule::Store::open_in(directory.path().to_owned())?;
-        let engine = Engine::start(config.clone(), directory.path().to_owned(), true)?;
+        let engine = Engine::start(
+            config.clone(),
+            directory.path().to_owned(),
+            true,
+            GoogleAuth::open(directory.path()),
+        )?;
         assert!(engine.worker.is_none());
         engine.replace(&config);
         assert!(engine.worker.is_none());

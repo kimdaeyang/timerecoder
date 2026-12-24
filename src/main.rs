@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod auth;
 mod clock;
 mod editor;
 mod engine;
@@ -10,8 +11,10 @@ mod schedule;
 mod studio;
 mod theme;
 mod trim;
+mod updater;
 
 fn main() -> eframe::Result {
+    updater::cleanup_old();
     let preview = std::env::args_os().any(|s| s == "--preview")
         || std::env::current_exe().is_ok_and(|exe| {
             exe.file_stem()
@@ -20,12 +23,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         if preview {
             concat!(
-                "timerecoder ",
+                "녹음 톡 ",
                 env!("CARGO_PKG_VERSION"),
                 " · 미리보기 (녹음 꺼짐)"
             )
         } else {
-            "timerecoder"
+            "녹음 톡"
         },
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()

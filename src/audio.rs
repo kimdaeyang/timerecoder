@@ -509,7 +509,7 @@ mod tests {
     #[test]
     #[ignore = "requires ffmpeg and ffprobe on PATH"]
     fn archives_stereo_mp3_and_edits_a_copy_without_replacing_the_original() -> Result<()> {
-        use crate::trim::{self, Format};
+        use crate::trim;
         assert!(encoder_available());
         let dir = tempfile::tempdir()?;
         let target = dir.path().join("아침 방송.mp3");
@@ -548,18 +548,10 @@ mod tests {
         let original = fs::read(&target)?;
         let waveform = trim::waveform(&target)?;
         assert_eq!(waveform.frames, 2 * waveform.rate);
-        for format in [Format::Mp3, Format::Wav] {
-            let copy = dir.path().join("편집본").with_extension(format.extension());
-            trim::export(
-                &target,
-                &copy,
-                waveform.rate / 2,
-                waveform.rate * 3 / 2,
-                format,
-            )?;
-            let trimmed = trim::waveform(&copy)?;
-            assert_eq!(trimmed.frames, trimmed.rate);
-        }
+        let copy = dir.path().join("편집본.mp3");
+        trim::export(&target, &copy, waveform.rate / 2, waveform.rate * 3 / 2)?;
+        let trimmed = trim::waveform(&copy)?;
+        assert_eq!(trimmed.frames, trimmed.rate);
         assert_eq!(fs::read(&target)?, original);
         Ok(())
     }

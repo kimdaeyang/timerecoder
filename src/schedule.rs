@@ -140,10 +140,10 @@ impl Schedule {
             .take(50)
             .collect::<String>();
         let title = title.trim_matches(['.', ' ']);
-        let folder = format!("{} - {}", self.id.simple(), title);
         let local_time = occurrence.start.with_timezone(&self.timezone);
+        let year = local_time.format("%Y").to_string();
         let name = if title.is_empty() { "방송" } else { title };
-        root.join(folder)
+        root.join(year)
             .join(format!("{}_{name}.mp3", local_time.format("%Y%m%d%H")))
     }
 }
@@ -190,9 +190,20 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(directory.join("app.lock"))?;
-        instance
-            .try_lock()
-            .context("timerecoder가 이미 실행 중이거나 앱 데이터를 잠글 수 없습니다.")?;
+        let mut locked = false;
+        for attempt in 0..15 {
+            if instance.try_lock().is_ok() {
+                locked = true;
+                break;
+            }
+            if attempt < 14 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        ensure!(
+            locked,
+            "녹음 톡이 이미 실행 중이거나 앱 데이터를 잠글 수 없습니다."
+        );
         let store = Self {
             config_path: directory.join("config.json"),
             directory,
@@ -281,9 +292,34 @@ mod tests {
         item.end = "20:30:00".parse().unwrap();
         item.validate().unwrap();
         let occurrence = item.on_date(item.first_date).unwrap();
-        assert!(
-            item.recording_path(std::path::Path::new("archive"), occurrence)
-                .ends_with("2026122408_아침방송.mp3")
+        assert_eq!(
+            item.recording_path(std::path::Path::new("녹음"), occurrence),
+            std::path::Path::new("녹음")
+                .join("2026")
+                .join("2026122408_아침방송.mp3")
+        );
+
+        let mut other = schedule(Repeat::Once);
+        other.id = Uuid::from_u128(2);
+        other.title = "저녁방송".into();
+        other.first_date = "2026-12-24".parse().unwrap();
+        other.start = "18:00:00".parse().unwrap();
+        other.end = "19:00:00".parse().unwrap();
+        let other_occurrence = other.on_date(other.first_date).unwrap();
+        assert_eq!(
+            other.recording_path(std::path::Path::new("녹음"), other_occurrence),
+            std::path::Path::new("녹음")
+                .join("2026")
+                .join("2026122418_저녁방송.mp3")
+        );
+
+        item.first_date = "2027-01-01".parse().unwrap();
+        let next_year = item.on_date(item.first_date).unwrap();
+        assert_eq!(
+            item.recording_path(std::path::Path::new("녹음"), next_year),
+            std::path::Path::new("녹음")
+                .join("2027")
+                .join("2027010108_아침방송.mp3")
         );
     }
 

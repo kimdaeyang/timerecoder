@@ -7,4 +7,6 @@
 *.mp3.part
 *.key
 studio-cache-*.json
+studio-oauth.local.json
+google-auth.json
 /pc-packages/

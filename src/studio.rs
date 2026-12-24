@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    auth::GoogleAuth,
     clock::Clock,
     schedule::{Config, Repeat, Schedule},
 };
@@ -49,7 +50,7 @@ impl Medium {
     pub fn label(self) -> &'static str {
         match self {
             Self::Radio => "1R",
-            Self::Music => "음악방송",
+            Self::Music => "음악FM",
         }
     }
 }
@@ -156,14 +157,19 @@ pub struct Sync {
 }
 
 impl Sync {
-    pub fn start(medium: Option<Medium>, directory: PathBuf, clock: Arc<Clock>) -> Result<Self> {
+    pub fn start(
+        medium: Option<Medium>,
+        directory: PathBuf,
+        clock: Arc<Clock>,
+        auth: GoogleAuth,
+    ) -> Result<Self> {
         let (commands, receiver) = mpsc::channel();
         let snapshot = Arc::new(RwLock::new(Snapshot::default()));
         let shared = Arc::clone(&snapshot);
         thread::Builder::new()
             .name("studio schedule".into())
             .spawn(move || {
-                run(medium, &directory, &clock, &shared, receiver);
+                run(medium, &directory, &clock, &auth, &shared, receiver);
             })?;
         Ok(Self { snapshot, commands })
     }
@@ -177,6 +183,7 @@ fn run(
     mut selected: Option<Medium>,
     directory: &Path,
     clock: &Clock,
+    auth: &GoogleAuth,
     shared: &RwLock<Snapshot>,
     commands: mpsc::Receiver<Option<Medium>>,
 ) {
@@ -218,17 +225,14 @@ fn run(
             };
         }
         shared.write().unwrap().loading = true;
-        let response = std::env::current_exe()
-            .map_err(anyhow::Error::from)
-            .and_then(|exe| request(&agent, medium, exe.parent().context("설치 경로 오류")?))
-            .and_then(|feed| {
-                let today = clock.status().now().map_or(feed.today, |now| {
-                    now.with_timezone(&chrono_tz::Asia::Seoul).date_naive()
-                });
-                let schedules = feed.schedules(medium, today, false)?;
-                let saved = save_cache(&cache, &feed);
-                Ok((schedules, feed.today.succ_opt(), saved))
+        let response = fetch_feed(&agent, medium, auth).and_then(|feed| {
+            let today = clock.status().now().map_or(feed.today, |now| {
+                now.with_timezone(&chrono_tz::Asia::Seoul).date_naive()
             });
+            let schedules = feed.schedules(medium, today, false)?;
+            let saved = save_cache(&cache, &feed);
+            Ok((schedules, feed.today.succ_opt(), saved))
+        });
         let delay = {
             let mut snapshot = shared.write().unwrap();
             snapshot.loading = false;
@@ -254,6 +258,38 @@ fn run(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+fn fetch_feed(agent: &ureq::Agent, medium: Medium, auth: &GoogleAuth) -> Result<Feed> {
+    if let Some(id_token) = auth.valid_id_token(agent)? {
+        return request_with_token(agent, medium, &id_token);
+    }
+    let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
+    let dir = exe.parent().context("설치 경로 오류")?;
+    if dir.join(medium.key_name()).is_file() {
+        return request(agent, medium, dir);
+    }
+    anyhow::bail!("예약 설정에서 Google 로그인해 주세요.")
+}
+
+fn request_with_token(agent: &ureq::Agent, medium: Medium, id_token: &str) -> Result<Feed> {
+    let mut response = agent
+        .get(format!("{URL}?medium={}", medium.code()))
+        .header("Authorization", format!("Bearer {id_token}"))
+        .call()
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(401 | 403) => {
+                anyhow::anyhow!("스튜디오 콕 접근 권한을 확인하거나 다시 로그인해 주세요.")
+            }
+            _ => anyhow::anyhow!("스튜디오 콕 편성표 연결 실패 · {error}"),
+        })?;
+    ensure!(response.status().as_u16() == 200, "편성표 응답 오류");
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(1_048_576)
+        .read_to_vec()?;
+    serde_json::from_slice(&bytes).context("편성표 응답을 읽을 수 없습니다.")
 }
 
 fn request(agent: &ureq::Agent, medium: Medium, directory: &Path) -> Result<Feed> {

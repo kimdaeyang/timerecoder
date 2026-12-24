@@ -5,7 +5,7 @@ use std::{
     process::Command,
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,10 +16,12 @@ use uuid::Uuid;
 
 use crate::{
     audio,
+    auth::GoogleAuth,
     clock::Status,
     engine::{Engine, Event},
     schedule::{Config, DAY_LABELS, Repeat, Schedule, Store, WEEKDAYS},
-    trim::{self, Format},
+    trim,
+    updater::{self, UpdateStatus},
 };
 
 use crate::{editor::Editor, theme::Studio};
@@ -52,6 +54,22 @@ struct State {
     message: Option<(String, bool)>,
     editor: Option<Editor>,
     edit_job: Option<mpsc::Receiver<Result<EditResult>>>,
+    auth: GoogleAuth,
+    auth_job: Option<mpsc::Receiver<Result<String>>>,
+    update_status: UpdateStatus,
+    update_job: Option<mpsc::Receiver<UpdateStatus>>,
+    restarting: bool,
+    archive: Vec<ArchiveEntry>,
+    archive_query: String,
+    archive_open: bool,
+    export_name: String,
+}
+
+struct ArchiveEntry {
+    path: PathBuf,
+    name: String,
+    date_label: String,
+    modified: SystemTime,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -157,7 +175,7 @@ impl eframe::App for RecorderApp {
             Ok(state) => state.show(ctx),
             Err(error) => {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.heading("timerecoder");
+                    ui.heading("녹음 톡");
                     ui.colored_label(
                         Studio::get(ui).warning,
                         format!("앱을 시작하지 못했습니다. {error:#}"),
@@ -190,7 +208,9 @@ impl State {
             return Self::from_config(store, config, Some(dir));
         }
         let (store, config) = Store::open()?;
-        Self::from_config(store, config, None)
+        let mut state = Self::from_config(store, config, None)?;
+        state.start_update_check();
+        Ok(state)
     }
 
     fn from_config(
@@ -202,7 +222,13 @@ impl State {
             .ok()
             .and_then(|zone| zone.parse::<Tz>().ok())
             .unwrap_or(chrono_tz::Asia::Seoul);
-        let engine = Engine::start(config.clone(), store.directory.clone(), preview.is_some())?;
+        let auth = GoogleAuth::open(&store.directory);
+        let engine = Engine::start(
+            config.clone(),
+            store.directory.clone(),
+            preview.is_some(),
+            auth.clone(),
+        )?;
         let monitor = audio::Monitor::start(config.device_id.clone())?;
         let mut message = None;
         let mut events = store.history().unwrap_or_else(|error| {
@@ -248,11 +274,42 @@ impl State {
             message,
             editor: None,
             edit_job: None,
+            auth,
+            auth_job: None,
+            update_status: UpdateStatus::Idle,
+            update_job: None,
+            restarting: false,
+            archive: Vec::new(),
+            archive_query: String::new(),
+            archive_open: false,
+            export_name: String::new(),
         })
     }
 
     fn show(&mut self, ctx: &egui::Context) {
         self.poll();
+        if !self.restarting
+            && self.active.is_empty()
+            && !self
+                .engine
+                .recording
+                .load(std::sync::atomic::Ordering::Acquire)
+            && let UpdateStatus::ReadyToRestart { exe, .. } = self.update_status.clone()
+        {
+            self.restarting = true;
+            self.editor = None;
+            self.engine.shutdown();
+            match updater::launch_updated(&exe) {
+                Ok(()) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Err(error) => {
+                    self.restarting = false;
+                    self.update_status = UpdateStatus::Failed(format!("{error:#}"));
+                }
+            }
+        }
         let status = self.engine.clock.status();
         let now = status.now();
         if self.draft.auto_date
@@ -275,7 +332,7 @@ impl State {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(Studio::get(ui).warning, "미리보기 · 실제 녹음 꺼짐");
                         for option in [crate::studio::Medium::Radio, crate::studio::Medium::Music] {
-                            if option.installed()
+                            if (self.auth.signed_in() || option.installed())
                                 && ui
                                     .selectable_label(
                                         self.config.medium == Some(option),
@@ -333,7 +390,7 @@ impl State {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("timerecoder")
+                        RichText::new("녹음 톡")
                             .size(22.0)
                             .strong()
                             .color(studio.accent),
@@ -355,7 +412,10 @@ impl State {
                         }
                         let owl = ui.visuals().dark_mode;
                         if ui
-                            .button(if owl { "여우" } else { "부엉이" })
+                            .add(
+                                egui::Button::new(if owl { "여우" } else { "부엉이" })
+                                    .min_size(Vec2::new(62.0, 0.0)),
+                            )
                             .on_hover_text("라디오 컷 테마 전환")
                             .clicked()
                         {
@@ -369,6 +429,10 @@ impl State {
                         if ui.button("구간 편집").clicked() {
                             self.settings_open = false;
                             self.editor_open = true;
+                            if self.editor.is_none() {
+                                self.archive_open = true;
+                                self.refresh_archive();
+                            }
                             self.message = None;
                         }
                         if now.is_some() {
@@ -382,6 +446,7 @@ impl State {
                     });
                 });
             });
+        let modal_area = ctx.available_rect().shrink2(Vec2::new(22.0, 18.0));
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -400,12 +465,20 @@ impl State {
                     });
             });
 
+        let window_frame = Frame::window(&ctx.style()).inner_margin(egui::Margin::same(16));
         let mut settings = self.settings_open;
         egui::Window::new("예약 설정")
             .open(&mut settings)
             .collapsible(false)
-            .default_width(835.0)
-            .default_height(565.0)
+            .frame(window_frame)
+            .constrain_to(modal_area)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(modal_area.center())
+            .default_size(Vec2::new(
+                modal_area.width().min(860.0),
+                modal_area.height().min(560.0),
+            ))
+            .max_size(modal_area.size())
             .vscroll(true)
             .show(ctx, |ui| {
                 self.feedback(ui);
@@ -419,9 +492,16 @@ impl State {
         egui::Window::new("녹음 파일 편집")
             .open(&mut edit)
             .collapsible(false)
-            .default_width(834.0)
-            .min_width(550.0)
-            .default_height(515.0)
+            .frame(window_frame)
+            .constrain_to(modal_area)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(modal_area.center())
+            .default_size(Vec2::new(
+                modal_area.width().min(860.0),
+                modal_area.height().min(520.0),
+            ))
+            .min_width(520.0_f32.min(modal_area.width()))
+            .max_size(modal_area.size())
             .id(egui::Id::new("waveform editor"))
             .vscroll(true)
             .show(ctx, |ui| {
@@ -678,7 +758,18 @@ impl State {
         });
         ui.add_space(15.0);
         drop(feed);
-        ui.heading("녹음 완료");
+        ui.horizontal(|ui| {
+            ui.heading("녹음 완료");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("지난 녹음").clicked() {
+                    self.settings_open = false;
+                    self.editor_open = true;
+                    self.archive_open = true;
+                    self.refresh_archive();
+                    self.message = None;
+                }
+            });
+        });
         let mut open = None;
         card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -731,27 +822,54 @@ impl State {
 
     fn medium_settings(&mut self, ui: &mut egui::Ui) {
         use crate::studio::Medium;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("스튜디오 콕");
+            if let Some(email) = self.auth.email() {
+                ui.label(RichText::new(email).color(Studio::get(ui).muted));
+                if ui.button("로그아웃").clicked() {
+                    let result = self.auth.sign_out().and_then(|()| {
+                        if let Some(medium) = self.config.medium
+                            && !medium.installed()
+                        {
+                            let mut next = self.config.clone();
+                            next.medium = None;
+                            self.commit(next)?;
+                        }
+                        Ok(())
+                    });
+                    self.report(result, "로그아웃했습니다.");
+                }
+            } else if self.auth_job.is_some() {
+                ui.spinner();
+                ui.label(RichText::new("브라우저에서 로그인 중...").color(Studio::get(ui).muted));
+            } else if GoogleAuth::configured() {
+                if ui.add(primary(ui, "Google 로그인")).clicked() {
+                    let auth = self.auth.clone();
+                    let (send, recv) = mpsc::channel();
+                    thread::spawn(move || {
+                        let _ = send.send(auth.sign_in());
+                    });
+                    self.auth_job = Some(recv);
+                    self.message = None;
+                }
+            }
+        });
+        let signed_in = self.auth.signed_in();
         let mut medium = self.config.medium;
         ui.horizontal_wrapped(|ui| {
             ui.strong("편성 매체");
             ui.selectable_value(&mut medium, None, "직접 예약");
             for option in [Medium::Radio, Medium::Music] {
-                ui.add_enabled_ui(option.installed(), |ui| {
+                ui.add_enabled_ui(signed_in || option.installed(), |ui| {
                     ui.selectable_value(&mut medium, Some(option), option.label());
                 })
                 .response
-                .on_disabled_hover_text("이 매체의 전용 PC 설치 키가 필요합니다.");
+                .on_disabled_hover_text("Google 로그인 후 선택할 수 있습니다.");
             }
             if medium.is_some() && ui.button("편성 새로 고침").clicked() {
                 self.engine.studio.fetch(medium);
             }
         });
-        if medium.is_none() && !Medium::Radio.installed() && !Medium::Music.installed() {
-            ui.colored_label(
-                Studio::get(ui).muted,
-                "편성 연동은 스튜디오 전용 PC 배포본에서 선택할 수 있습니다.",
-            );
-        }
         if medium != self.config.medium {
             let mut next = self.config.clone();
             next.medium = medium;
@@ -862,11 +980,13 @@ impl State {
         ui.add_enabled_ui(self.active.is_empty() || self.preview.is_some(), |ui| {
             self.medium_settings(ui);
             self.device_settings(ui);
+            self.storage(ui);
         });
+        self.version_row(ui);
         if !self.active.is_empty() && self.preview.is_none() {
             ui.colored_label(
                 Studio::get(ui).muted,
-                "녹음이 끝나면 매체와 장치를 변경할 수 있습니다.",
+                "녹음이 끝나면 설정을 변경할 수 있습니다.",
             );
         }
         ui.add_space(12.0);
@@ -900,7 +1020,6 @@ impl State {
                     });
                 }
             });
-            self.storage(ui);
             return;
         }
         ui.columns(2, |columns| {
@@ -1017,8 +1136,6 @@ impl State {
             });
             card(&columns[1]).show(&mut columns[1], |ui| self.form(ui, now));
         });
-        ui.add_space(14.0);
-        self.storage(ui);
     }
 
     fn form(&mut self, ui: &mut egui::Ui, now: Option<DateTime<Utc>>) {
@@ -1128,30 +1245,33 @@ impl State {
     }
 
     fn storage(&mut self, ui: &mut egui::Ui) {
-        card(ui).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("저장 폴더");
-                if ui.button("폴더 열기").clicked() {
-                    let result = fs::create_dir_all(&self.config.output).and_then(|()| {
-                        Command::new("explorer.exe")
-                            .arg(&self.config.output)
-                            .spawn()
-                    });
-                    if let Err(error) = result {
-                        self.message = Some((error.to_string(), true));
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("저장 폴더");
+            if ui.button("폴더 지정").clicked() {
+                let mut dialog = rfd::FileDialog::new();
+                if self.config.output.exists() {
+                    dialog = dialog.set_directory(&self.config.output);
                 }
-                if ui.button("변경").clicked()
-                    && let Some(folder) = rfd::FileDialog::new()
-                        .set_directory(&self.config.output)
-                        .pick_folder()
-                {
+                if let Some(folder) = dialog.pick_folder() {
                     let mut next = self.config.clone();
                     next.output = folder;
                     let result = self.commit(next);
+                    if result.is_ok() {
+                        self.refresh_archive();
+                    }
                     self.report(result, "저장 폴더를 변경했습니다.");
                 }
-            });
+            }
+            if ui.button("폴더 열기").clicked() {
+                let result = fs::create_dir_all(&self.config.output).and_then(|()| {
+                    Command::new("explorer.exe")
+                        .arg(&self.config.output)
+                        .spawn()
+                });
+                if let Err(error) = result {
+                    self.message = Some((error.to_string(), true));
+                }
+            }
             ui.label(
                 RichText::new(self.config.output.display().to_string())
                     .color(Studio::get(ui).muted),
@@ -1159,89 +1279,220 @@ impl State {
         });
     }
 
+    fn version_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("버전");
+            ui.label(
+                RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                    .color(Studio::get(ui).muted),
+            );
+            match &self.update_status {
+                UpdateStatus::Checking => {
+                    ui.spinner();
+                    ui.label(RichText::new("업데이트 확인 중...").color(Studio::get(ui).muted));
+                }
+                UpdateStatus::UpToDate => {
+                    ui.label(RichText::new("최신 버전").color(Studio::get(ui).muted));
+                }
+                UpdateStatus::ReadyToRestart { version, .. } => {
+                    ui.colored_label(
+                        Studio::get(ui).primary,
+                        format!("{version} 업데이트 준비 완료"),
+                    );
+                }
+                UpdateStatus::Failed(err) => {
+                    ui.colored_label(Studio::get(ui).warning, err);
+                }
+                UpdateStatus::Idle => {}
+            }
+            if self.preview.is_none()
+                && !matches!(
+                    self.update_status,
+                    UpdateStatus::Checking | UpdateStatus::ReadyToRestart { .. }
+                )
+                && ui.button("업데이트 확인").clicked()
+            {
+                self.start_update_check();
+            }
+        });
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_job.is_some() {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        self.update_job = Some(updater::check_in_background());
+    }
+
     fn trimming(&mut self, ui: &mut egui::Ui) {
+        let mut pick = None;
         card(ui).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("파형 편집");
                 if ui
-                    .add_enabled(self.edit_job.is_none(), egui::Button::new("MP3 / WAV 열기"))
+                    .toggle_value(&mut self.archive_open, "지난 녹음")
+                    .clicked()
+                    && self.archive_open
+                {
+                    self.refresh_archive();
+                }
+                if ui
+                    .add_enabled(self.edit_job.is_none(), egui::Button::new("다른 파일 열기"))
                     .clicked()
                     && let Some(file) = rfd::FileDialog::new()
-                        .add_filter("MP3 / WAV", &["mp3", "wav"])
+                        .add_filter("오디오 파일", &["mp3", "wav"])
                         .set_directory(&self.config.output)
                         .pick_file()
                 {
-                    self.load(file);
+                    pick = Some(file);
                 }
                 if self.edit_job.is_some() {
                     ui.spinner();
                     ui.label("오디오 처리 중");
                 }
             });
+            if self.archive_open || self.editor.is_none() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.archive_query)
+                            .hint_text("방송 이름 · 날짜 검색")
+                            .desired_width((ui.available_width() - 104.0).max(140.0)),
+                    );
+                    if ui.button("새로고침").clicked() {
+                        self.refresh_archive();
+                    }
+                });
+                ui.add_space(4.0);
+                let query = self.archive_query.trim().to_lowercase();
+                let filtered: Vec<_> = self
+                    .archive
+                    .iter()
+                    .filter(|entry| {
+                        query.is_empty()
+                            || entry.name.to_lowercase().contains(&query)
+                            || entry.date_label.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                egui::ScrollArea::vertical()
+                    .id_salt("archive_browser")
+                    .max_height(if self.editor.is_some() { 160.0 } else { 320.0 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.archive.is_empty() {
+                            ui.colored_label(Studio::get(ui).muted, "저장된 녹음 파일이 없습니다.");
+                        } else if filtered.is_empty() {
+                            ui.colored_label(Studio::get(ui).muted, "일치하는 녹음이 없습니다.");
+                        }
+                        for (index, entry) in filtered.iter().enumerate() {
+                            if index > 0 {
+                                ui.separator();
+                            }
+                            let label = format!(
+                                "{}      {}     ·     열기  ›",
+                                entry.date_label, entry.name
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.edit_job.is_none(),
+                                    egui::Button::new(RichText::new(label).color(Studio::get(ui).ink))
+                                        .min_size(Vec2::new(ui.available_width(), 30.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text(entry.path.display().to_string())
+                                .clicked()
+                            {
+                                pick = Some(entry.path.clone());
+                            }
+                        }
+                    });
+                if self.editor.is_some() {
+                    ui.separator();
+                }
+            }
             let Some(editor) = &mut self.editor else {
-                ui.label("MP3 또는 WAV를 열고 남길 시작점과 끝점을 선택하세요. 편집본은 새 파일로 저장합니다.");
                 return;
             };
-            ui.add(egui::Label::new(RichText::new(editor.path.file_name().unwrap_or_default().to_string_lossy()).color(Studio::get(ui).muted)).truncate()).on_hover_text(editor.path.display().to_string());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        editor
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy(),
+                    )
+                    .color(Studio::get(ui).muted),
+                )
+                .truncate(),
+            )
+            .on_hover_text(editor.path.display().to_string());
             ui.add_space(4.0);
             ui.add_enabled_ui(self.edit_job.is_none(), |ui| editor.show(ui));
             ui.add_space(10.0);
-            let mut format = None;
+            let mut export = false;
             ui.horizontal_wrapped(|ui| {
-                let (start,end)=editor.selection();
-                let valid = self.edit_job.is_none() && end>start;
-                if ui.add_enabled(valid, primary(ui,"WAV 저장")).clicked() {
-                    format = Some(Format::Wav);
-                }
+                let (start, end) = editor.selection();
+                let valid = self.edit_job.is_none() && end > start;
+                ui.label("파일 이름");
+                ui.add_enabled(
+                    self.edit_job.is_none(),
+                    egui::TextEdit::singleline(&mut self.export_name)
+                        .hint_text("내보낼 파일 이름")
+                        .desired_width(240.0),
+                );
                 if ui
-                    .add_enabled(valid,primary(ui,"MP3 내보내기"))
+                    .add_enabled(valid, primary(ui, "MP3 내보내기"))
                     .clicked()
                 {
-                    format = Some(Format::Mp3);
+                    export = true;
                 }
-                ui.label(RichText::new("MP3 · FFmpeg 필요 · 44.1 kHz / 96 kbps").color(Studio::get(ui).muted));
             });
-            if let Some(format) = format {
+            if export {
                 editor.stop();
-                let default_name = match format {
-                    Format::Wav => format!(
-                        "{}-trim.wav",
-                        editor
-                            .path
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                    ),
-                    Format::Mp3 => {
-                        format!("episode{}.mp3", &Uuid::new_v4().simple().to_string()[..12])
-                    }
+                let base = sanitize_filename(&self.export_name);
+                let stem = if base.is_empty() {
+                    default_export_name(&editor.path)
+                } else {
+                    base
                 };
+                let default_name = format!("{stem}.mp3");
                 let dialog = rfd::FileDialog::new()
                     .set_file_name(default_name)
-                    .add_filter(format.extension(), &[format.extension()]);
+                    .add_filter("MP3", &["mp3"]);
                 let dialog = if let Some(parent) = editor.path.parent() {
                     dialog.set_directory(parent)
                 } else {
                     dialog
                 };
                 if let Some(target) = dialog.save_file() {
-                    let target = target.with_extension(format.extension());
+                    let target = ensure_mp3_extension(target);
                     let source = editor.path.clone();
                     let (first, last) = editor.selection();
                     self.edit_job = Some(job(move || {
-                        trim::export(&source, &target, first, last, format)?;
+                        trim::export(&source, &target, first, last)?;
                         Ok(EditResult::Exported(target))
                     }));
                     self.message = None;
                 }
             }
         });
+        if let Some(path) = pick {
+            self.load(path);
+        }
+    }
+
+    fn refresh_archive(&mut self) {
+        self.archive = scan_archive(&self.config.output, self.display_zone());
     }
 
     fn load(&mut self, path: PathBuf) {
         self.settings_open = false;
         self.editor_open = true;
+        self.archive_open = false;
         self.editor = None;
+        self.export_name = default_export_name(&path);
         self.message = None;
         let gate = self.engine.recording.clone();
         self.edit_job = Some(job(move || {
@@ -1310,6 +1561,40 @@ impl State {
                 self.message = Some((format!("녹음 내역 저장 실패 · {error:#}"), true));
             }
         }
+        if let Some(job) = &self.update_job {
+            let completed = match job.try_recv() {
+                Ok(status) => Some(status),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(UpdateStatus::Failed("업데이트 확인이 중단되었습니다.".into()))
+                }
+            };
+            if let Some(status) = completed {
+                self.update_job = None;
+                self.update_status = status;
+            }
+        }
+        if let Some(job) = &self.auth_job {
+            let completed = match job.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("로그인 작업이 중단되었습니다.")))
+                }
+            };
+            if let Some(result) = completed {
+                self.auth_job = None;
+                match result {
+                    Ok(email) => {
+                        self.message = Some((format!("로그인 완료 · {email}"), false));
+                        if self.config.medium.is_some() {
+                            self.engine.studio.fetch(self.config.medium);
+                        }
+                    }
+                    Err(error) => self.message = Some((format!("{error:#}"), true)),
+                }
+            }
+        }
         if let Some(job) = &self.edit_job {
             let completed = match job.try_recv() {
                 Ok(result) => Some(result),
@@ -1321,7 +1606,10 @@ impl State {
             if let Some(result) = completed {
                 self.edit_job = None;
                 match result {
-                    Ok(EditResult::Loaded(editor)) => self.editor = Some(*editor),
+                    Ok(EditResult::Loaded(editor)) => {
+                        self.export_name = default_export_name(&editor.path);
+                        self.editor = Some(*editor);
+                    }
                     Ok(EditResult::Exported(path)) => {
                         self.message = Some((format!("저장 완료 · {}", path.display()), false))
                     }
@@ -1346,6 +1634,100 @@ impl State {
             Ok(()) => (success.to_owned(), false),
             Err(error) => (format!("{error:#}"), true),
         });
+    }
+}
+
+fn scan_archive(root: &Path, zone: Tz) -> Vec<ArchiveEntry> {
+    let mut entries = Vec::new();
+    collect_archive(root, zone, 0, &mut entries);
+    entries.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
+    entries
+}
+
+fn collect_archive(dir: &Path, zone: Tz, depth: usize, out: &mut Vec<ArchiveEntry>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for item in read.flatten() {
+        let path = item.path();
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_archive(&path, zone, depth + 1, out);
+        } else if meta.is_file()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("wav")
+            })
+        {
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let date_label = DateTime::<Utc>::from(modified)
+                .with_timezone(&zone)
+                .format("%Y-%m-%d %H:%M")
+                .to_string();
+            let name = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            out.push(ArchiveEntry {
+                path,
+                name,
+                date_label,
+                modified,
+            });
+        }
+    }
+}
+
+fn default_export_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    if stem.is_empty() {
+        "편집본".to_owned()
+    } else {
+        format!("{stem}_편집")
+    }
+}
+
+fn sanitize_filename(input: &str) -> String {
+    let trimmed = input.trim();
+    let without_ext = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".mp3") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    without_ext
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim_matches(['.', ' '])
+        .to_owned()
+}
+
+fn ensure_mp3_extension(path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+    {
+        path
+    } else {
+        let mut os = path.into_os_string();
+        os.push(".mp3");
+        PathBuf::from(os)
     }
 }
 
@@ -1419,7 +1801,7 @@ fn primary<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {
 
 fn configure(ctx: &egui::Context) {
     Studio::apply(ctx, false);
-    ctx.style_mut(|style| {
+    ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(9.0, 8.0);
         style.spacing.button_padding = Vec2::new(9.0, 4.0);
         style
@@ -1591,6 +1973,10 @@ mod tests {
         assert!(state.settings_open);
         assert!(form.iter().any(|(text, _)| text.contains("녹음 장치")));
         assert!(form.iter().any(|(text, _)| text.contains("방송 이름")));
+        assert!(
+            form.iter()
+                .any(|(text, _)| text.contains(&format!("v{}", updater::CURRENT_VERSION)))
+        );
         state.settings_open = false;
         render(&mut state, &ctx, vec![]);
         click(&mut state, &ctx, "완료방송");
@@ -1606,6 +1992,90 @@ mod tests {
             state.editor.as_ref().map(|editor| &editor.path),
             Some(&archive)
         );
+        let edited = render(&mut state, &ctx, vec![]);
+        assert!(edited.iter().any(|(text, _)| text.contains("MP3 내보내기")));
+        assert!(!edited.iter().any(|(text, _)| text.contains("WAV 저장")));
+        Ok(())
+    }
+
+    #[test]
+    fn fox_and_owl_themes_keep_identical_button_and_text_sizing() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let fox = ctx.style();
+        Studio::apply(&ctx, true);
+        let owl = ctx.style();
+        assert_eq!(fox.spacing.button_padding, owl.spacing.button_padding);
+        assert_eq!(fox.spacing.item_spacing, owl.spacing.item_spacing);
+        assert_eq!(fox.text_styles, owl.text_styles);
+    }
+
+    #[test]
+    fn past_recordings_can_be_discovered_opened_and_renamed_for_export() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, mut config) = Store::open_in(dir.path().to_owned())?;
+        let output = dir.path().join("recordings");
+        let show_dir = output.join("00000000000000000000000000000001 - 아침방송");
+        fs::create_dir_all(&show_dir)?;
+        let past = show_dir.join("2026122008_아침방송.wav");
+        let mut writer = hound::WavWriter::create(
+            &past,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..96 {
+            writer.write_sample(0_i16)?;
+        }
+        writer.finalize()?;
+        fs::write(show_dir.join("incomplete.mp3.part"), b"partial")?;
+        config.output = output;
+
+        let found = scan_archive(&config.output, chrono_tz::Asia::Seoul);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "2026122008_아침방송");
+        assert_eq!(found[0].path, past);
+
+        assert_eq!(default_export_name(&past), "2026122008_아침방송_편집");
+        assert_eq!(sanitize_filename("  홍길동:인터뷰.MP3 "), "홍길동_인터뷰");
+        assert_eq!(
+            ensure_mp3_extension(PathBuf::from("12.24_홍길동")),
+            PathBuf::from("12.24_홍길동.mp3")
+        );
+        assert_eq!(
+            ensure_mp3_extension(PathBuf::from("홍길동.mp3")),
+            PathBuf::from("홍길동.mp3")
+        );
+
+        let mut state = State::from_config(store, config, None)?;
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        render(&mut state, &ctx, vec![]);
+        click(&mut state, &ctx, "지난 녹음");
+        assert!(state.editor_open);
+        assert!(state.archive_open);
+        let browser = render(&mut state, &ctx, vec![]);
+        assert!(
+            browser
+                .iter()
+                .any(|(text, _)| text.contains("2026122008_아침방송"))
+        );
+        click(&mut state, &ctx, "2026122008_아침방송");
+        for _ in 0..100 {
+            state.poll();
+            if state.edit_job.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            state.editor.as_ref().map(|editor| &editor.path),
+            Some(&past)
+        );
+        assert_eq!(state.export_name, "2026122008_아침방송_편집");
         Ok(())
     }
 }

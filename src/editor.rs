@@ -46,6 +46,7 @@ pub struct Editor {
     player: Option<Playback>,
     gate: Arc<AtomicBool>,
     error: Option<String>,
+    guides_enabled: bool,
     // One min/max per display column. Recompute only when the viewport changes.
     columns: Vec<(f32, f32)>,
     cached: Option<(f64, f64, usize)>,
@@ -69,6 +70,7 @@ impl Editor {
             player: None,
             gate,
             error: None,
+            guides_enabled: true,
             columns: vec![],
             cached: None,
         }
@@ -271,6 +273,9 @@ impl Editor {
             if ui.button("자르기 초기화").clicked() {
                 self.reset();
             }
+            if !self.wave.guides.is_empty() {
+                ui.toggle_value(&mut self.guides_enabled, "코너 가이드");
+            }
             ui.colored_label(t.muted, "휠 확대·축소   /   Shift + 휠 이동");
         });
         ui.horizontal_wrapped(|ui| {
@@ -319,6 +324,24 @@ impl Editor {
         }
     }
 
+    fn snap(&self, time: f64, width: f32, alt_held: bool) -> (f64, Option<f64>) {
+        if alt_held || !self.guides_enabled || self.wave.guides.is_empty() || width <= 0.0 {
+            return (time, None);
+        }
+        let tolerance = 10.0 * self.view.span / f64::from(width);
+        let nearest = self
+            .wave
+            .guides
+            .iter()
+            .copied()
+            .filter(|&g| (g - time).abs() <= tolerance)
+            .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()));
+        match nearest {
+            Some(guide) => (guide, Some(guide)),
+            None => (time, None),
+        }
+    }
+
     fn timeline(&mut self, ui: &mut egui::Ui, t: Studio) {
         let total = self.duration();
         let (response, painter) = ui.allocate_painter(
@@ -358,6 +381,7 @@ impl Editor {
                 );
             }
         }
+        let alt_held = ui.input(|i| i.modifiers.alt);
         let view = self.view;
         let x_at =
             |sec: f64| bounds.left() + ((sec - view.start) / view.span) as f32 * bounds.width();
@@ -374,7 +398,8 @@ impl Editor {
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.seek(view.time(fraction(pos.x)), self.player.is_some());
+            let (time, _) = self.snap(view.time(fraction(pos.x)), bounds.width(), alt_held);
+            self.seek(time, self.player.is_some());
         }
         if response.drag_started() {
             self.drag = ui.input(|i| i.pointer.press_origin()).map(edge);
@@ -386,7 +411,7 @@ impl Editor {
         if (response.dragged() || response.drag_stopped())
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let time = view.time(fraction(pos.x));
+            let (time, _) = self.snap(view.time(fraction(pos.x)), bounds.width(), alt_held);
             let min = 1. / f64::from(self.wave.rate);
             match self.drag {
                 Some(Drag::In) => {
@@ -471,6 +496,39 @@ impl Editor {
                 Stroke::new(1.0_f32, col),
             );
         }
+        let hovered_snap = if over && let Some(p) = pointer {
+            self.snap(view.time(fraction(p.x)), bounds.width(), alt_held).1
+        } else {
+            None
+        };
+        if self.guides_enabled {
+            for &guide in &self.wave.guides {
+                let gx = x_at(guide);
+                if (area.left()..=area.right()).contains(&gx) {
+                    let active = hovered_snap == Some(guide);
+                    let color = if active {
+                        t.warning
+                    } else {
+                        t.warning.gamma_multiply(0.55)
+                    };
+                    paint.vline(
+                        gx,
+                        area.y_range(),
+                        Stroke::new(if active { 2.0_f32 } else { 1.0_f32 }, color),
+                    );
+                    paint.add(egui::Shape::convex_polygon(
+                        vec![
+                            pos2(gx, area.top()),
+                            pos2(gx + 4.0, area.top() + 4.0),
+                            pos2(gx, area.top() + 8.0),
+                            pos2(gx - 4.0, area.top() + 4.0),
+                        ],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+        }
         for (xx, name, align) in [
             (x_at(self.first), "A", Align2::LEFT_TOP),
             (x_at(self.last), "S", Align2::RIGHT_TOP),
@@ -501,19 +559,32 @@ impl Editor {
             ));
         }
         if over && let Some(p) = pointer {
+            let hover_time = hovered_snap.unwrap_or_else(|| view.time(fraction(p.x)));
+            let hover_x = hovered_snap.map_or(p.x, x_at);
             paint.vline(
-                p.x,
+                hover_x,
                 area.y_range(),
-                Stroke::new(1.0_f32, t.muted.gamma_multiply(0.5)),
+                Stroke::new(
+                    1.0_f32,
+                    if hovered_snap.is_some() {
+                        t.warning
+                    } else {
+                        t.muted.gamma_multiply(0.5)
+                    },
+                ),
             );
             let x =
-                p.x.clamp(area.left() + 48., area.right().max(area.left() + 96.) - 48.);
+                hover_x.clamp(area.left() + 48., area.right().max(area.left() + 96.) - 48.);
             paint.text(
                 pos2(x, area.bottom() - 5.),
                 Align2::CENTER_BOTTOM,
-                timestamp(view.time(fraction(p.x))),
+                timestamp(hover_time),
                 FontId::monospace(12.),
-                t.ink,
+                if hovered_snap.is_some() {
+                    t.warning
+                } else {
+                    t.ink
+                },
             );
         }
         let (track, drag) = ui.allocate_exact_size(
@@ -602,6 +673,7 @@ mod tests {
                 rate: 1_000,
                 stride: 2,
                 peaks: vec![(0., 0.); 300_000],
+                guides: vec![],
             },
             Arc::default(),
         )
@@ -770,5 +842,28 @@ mod tests {
         e.listen();
         assert!(e.player.is_none());
         assert!(e.error.is_some());
+    }
+
+    #[test]
+    fn playhead_snaps_magnetically_to_nearby_corner_guide() {
+        let mut e = fixture();
+        e.wave.guides = vec![120.0, 300.0];
+        // Within 10px of 120.0s on an 800px wide timeline (600s span -> 10px = 7.5s)
+        let (snapped, hit) = e.snap(124.0, 800.0, false);
+        assert_eq!(snapped, 120.0);
+        assert_eq!(hit, Some(120.0));
+        // Farther than 10px -> no snap
+        let (free, miss) = e.snap(135.0, 800.0, false);
+        assert_eq!(free, 135.0);
+        assert_eq!(miss, None);
+        // Alt bypasses snapping
+        let (bypass, none) = e.snap(124.0, 800.0, true);
+        assert_eq!(bypass, 124.0);
+        assert_eq!(none, None);
+        // Toggling guides off disables snapping
+        e.guides_enabled = false;
+        let (off, off_hit) = e.snap(124.0, 800.0, false);
+        assert_eq!(off, 124.0);
+        assert_eq!(off_hit, None);
     }
 }

@@ -14,7 +14,7 @@ use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
-use crate::{audio, clock::Clock, schedule::Config};
+use crate::{audio, clock::Clock, schedule::Config, studio};
 
 const ARM_AHEAD: TimeDelta = TimeDelta::seconds(2);
 const TICK: Duration = Duration::from_millis(40);
@@ -40,6 +40,7 @@ pub enum Event {
 }
 
 pub struct Engine {
+    pub studio: studio::Sync,
     pub clock: Arc<Clock>,
     pub events: mpsc::Receiver<Event>,
     config: Arc<RwLock<Config>>,
@@ -48,10 +49,12 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(config: Config) -> Result<Self> {
+    pub fn start(config: Config, directory: PathBuf) -> Result<Self> {
         let config = Arc::new(RwLock::new(config));
         let stop = Arc::new(AtomicBool::new(false));
         let clock = Arc::new(Clock::start()?);
+        let studio = studio::Sync::start(config.read().unwrap().medium, directory, clock.clone())?;
+        let schedules = studio.snapshot.clone();
         let (send, events) = mpsc::channel();
         let running_config = Arc::clone(&config);
         let running_stop = Arc::clone(&stop);
@@ -59,9 +62,16 @@ impl Engine {
         let worker = thread::Builder::new()
             .name("scheduler".into())
             .spawn(move || {
-                run(&running_config, &running_clock, &running_stop, &send);
+                run(
+                    &running_config,
+                    &schedules,
+                    &running_clock,
+                    &running_stop,
+                    &send,
+                );
             })?;
         Ok(Self {
+            studio,
             clock,
             events,
             config,
@@ -71,7 +81,11 @@ impl Engine {
     }
 
     pub fn replace(&self, config: &Config) {
-        *self.config.write().unwrap() = config.clone();
+        let mut current = self.config.write().unwrap();
+        if current.medium != config.medium {
+            self.studio.fetch(config.medium);
+        }
+        *current = config.clone();
     }
 
     pub fn shutdown(&mut self) {
@@ -90,6 +104,7 @@ impl Drop for Engine {
 
 fn run(
     config: &RwLock<Config>,
+    studio: &RwLock<studio::Snapshot>,
     clock: &Clock,
     stop: &Arc<AtomicBool>,
     events: &mpsc::Sender<Event>,
@@ -115,7 +130,12 @@ fn run(
         if sample_is_current && let Some(now) = status.now() {
             let observed = Instant::now();
             let config = config.read().unwrap();
-            for schedule in config.schedules.iter().filter(|schedule| schedule.enabled) {
+            let feed = studio.read().unwrap();
+            for schedule in feed
+                .effective(&config)
+                .iter()
+                .filter(|schedule| schedule.enabled)
+            {
                 let seen = handled.get(&schedule.id).copied();
                 let floor = now - lateness;
                 let mut missed_from = last_seen.unwrap_or(floor);

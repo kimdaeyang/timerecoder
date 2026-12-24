@@ -151,6 +151,8 @@ impl Schedule {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
+    pub medium: Option<crate::studio::Medium>,
+    #[serde(default)]
     pub device_id: Option<String>,
     pub output: PathBuf,
     pub schedules: Vec<Schedule>,
@@ -197,6 +199,7 @@ impl Store {
         let config = match fs::read(&store.config_path) {
             Ok(data) => serde_json::from_slice(&data).context("config.json을 읽을 수 없습니다.")?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Config {
+                medium: None,
                 device_id: None,
                 output: dirs::audio_dir()
                     .unwrap_or_else(|| store.directory.clone())

@@ -195,7 +195,7 @@ impl State {
             .ok()
             .and_then(|zone| zone.parse::<Tz>().ok())
             .unwrap_or(chrono_tz::Asia::Seoul);
-        let engine = Engine::start(config.clone())?;
+        let engine = Engine::start(config.clone(), store.directory.clone())?;
         let monitor = audio::Monitor::start(config.device_id.clone())?;
         let mut message = None;
         let events = store.history().unwrap_or_else(|error| {
@@ -232,7 +232,7 @@ impl State {
             self.draft.auto_date = false;
         }
         let display_now = now.unwrap_or_else(Utc::now);
-        let local = display_now.with_timezone(&self.local_zone);
+        let local = display_now.with_timezone(&self.display_zone());
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::new()
@@ -269,7 +269,7 @@ impl State {
                             ui.label(
                                 RichText::new(local.format("%H:%M:%S").to_string()).size(19.0),
                             )
-                            .on_hover_text(self.local_zone.name());
+                            .on_hover_text(self.display_zone().name());
                         } else {
                             ui.colored_label(WARNING, "표준시 대기 중");
                         }
@@ -327,8 +327,21 @@ impl State {
         }
     }
 
+    fn display_zone(&self) -> Tz {
+        if self.config.medium.is_some() {
+            chrono_tz::Asia::Seoul
+        } else {
+            self.local_zone
+        }
+    }
+
     fn dashboard(&mut self, ui: &mut egui::Ui, now: DateTime<Utc>, synced: bool) {
         let endpoint = self.monitor.endpoints.read().unwrap().clone();
+        let feed = self.engine.studio.snapshot.read().unwrap();
+        let needs_feed = self
+            .config
+            .medium
+            .is_some_and(|medium| !feed.ready(medium, now));
         let recording = self
             .active
             .values()
@@ -351,6 +364,12 @@ impl State {
             "장치 확인 필요"
         } else if !synced {
             "표준시 대기 중"
+        } else if needs_feed {
+            if feed.loading || feed.error.is_none() {
+                "편성 확인 중"
+            } else {
+                "편성 연결 확인 필요"
+            }
         } else {
             "녹음 대기 중"
         };
@@ -366,7 +385,7 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 let color = if recording {
                     LIVE
-                } else if !synced || endpoint.error.is_some() || !self.encoder_ready {
+                } else if !synced || endpoint.error.is_some() || !self.encoder_ready || needs_feed {
                     WARNING
                 } else {
                     ACCENT
@@ -397,13 +416,33 @@ impl State {
             });
         });
         ui.add_space(14.0);
-        ui.horizontal(|ui| {
+        let zone = self.display_zone();
+        ui.horizontal_wrapped(|ui| {
             ui.heading("오늘의 녹음 예약");
-            ui.label(RichText::new(self.local_zone.name()).color(MUTED));
+            if let Some(medium) = self.config.medium {
+                ui.colored_label(ACCENT, format!("{} · 한국 시각", medium.label()));
+                if feed.loading {
+                    ui.spinner();
+                }
+                if feed.cached && !needs_feed {
+                    ui.colored_label(WARNING, "마지막 편성표 사용 중");
+                } else if let Some(time) = feed.updated {
+                    ui.colored_label(
+                        MUTED,
+                        format!("{} 편성 확인", time.with_timezone(&zone).format("%H:%M:%S")),
+                    );
+                }
+            } else {
+                ui.label(RichText::new(zone.name()).color(MUTED));
+            }
         });
-        let zone = self.local_zone;
+        if self.config.medium.is_some()
+            && let Some(error) = &feed.error
+        {
+            ui.colored_label(WARNING, error);
+        }
         let mut rows = Vec::new();
-        for schedule in &self.config.schedules {
+        for schedule in feed.effective(&self.config) {
             for item in schedule.today(now, zone) {
                 if self
                     .active
@@ -440,7 +479,9 @@ impl State {
         rows.sort_by_key(|row| row.0);
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if rows.is_empty() {
+            if rows.is_empty() && needs_feed {
+                ui.colored_label(WARNING, "오늘의 편성표를 기다리고 있습니다.");
+            } else if rows.is_empty() {
                 ui.colored_label(MUTED, "오늘 남은 예약이 없습니다.");
             }
             egui::ScrollArea::vertical()
@@ -489,6 +530,7 @@ impl State {
                 });
         });
         ui.add_space(15.0);
+        drop(feed);
         ui.heading("녹음 완료");
         let mut open = None;
         card().show(ui, |ui| {
@@ -534,6 +576,37 @@ impl State {
         });
         if let Some(path) = open {
             self.load(path);
+        }
+    }
+
+    fn medium_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::studio::Medium;
+        let mut medium = self.config.medium;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("편성 매체");
+            ui.selectable_value(&mut medium, None, "직접 예약");
+            for option in [Medium::Radio, Medium::Music] {
+                ui.add_enabled_ui(option.installed(), |ui| {
+                    ui.selectable_value(&mut medium, Some(option), option.label());
+                })
+                .response
+                .on_disabled_hover_text("이 매체의 전용 PC 설치 키가 필요합니다.");
+            }
+            if medium.is_some() && ui.button("편성 새로 고침").clicked() {
+                self.engine.studio.fetch(medium);
+            }
+        });
+        if medium.is_none() && !Medium::Radio.installed() && !Medium::Music.installed() {
+            ui.colored_label(
+                MUTED,
+                "편성 연동은 스튜디오 전용 PC 배포본에서 선택할 수 있습니다.",
+            );
+        }
+        if medium != self.config.medium {
+            let mut next = self.config.clone();
+            next.medium = medium;
+            let result = self.commit(next);
+            self.report(result, "편성 매체를 저장했습니다.");
         }
     }
 
@@ -623,11 +696,47 @@ impl State {
             }
         });
         ui.add_space(14.0);
-        ui.add_enabled_ui(self.active.is_empty(), |ui| self.device_settings(ui));
+        ui.add_enabled_ui(self.active.is_empty(), |ui| {
+            self.medium_settings(ui);
+            self.device_settings(ui);
+        });
         if !self.active.is_empty() {
-            ui.colored_label(MUTED, "녹음이 끝나면 장치를 변경할 수 있습니다.");
+            ui.colored_label(MUTED, "녹음이 끝나면 매체와 장치를 변경할 수 있습니다.");
         }
         ui.add_space(12.0);
+        if let Some(medium) = self.config.medium {
+            card().show(ui, |ui| {
+                ui.heading(format!("스튜디오 콕 · {} 편성", medium.label()));
+                let feed = self.engine.studio.snapshot.read().unwrap();
+                if let Some(error) = &feed.error {
+                    ui.colored_label(WARNING, error);
+                }
+                ui.label("한국 시각 기준 오늘과 내일의 로컬방송 편성을 2분마다 확인합니다.");
+                for item in feed.effective(&self.config) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            MUTED,
+                            format!(
+                                "{}    {} – {}",
+                                item.first_date.format("%m/%d"),
+                                item.start.format("%H:%M:%S"),
+                                item.end.format("%H:%M:%S")
+                            ),
+                        );
+                        ui.strong(&item.title);
+                        if let Some(now) = now
+                            && let Some(time) = item.on_date(item.first_date)
+                            && time.start <= now
+                            && now < time.end
+                        {
+                            ui.colored_label(ACCENT, "방송 시간");
+                        }
+                    });
+                }
+            });
+            self.storage(ui);
+            return;
+        }
         ui.columns(2, |columns| {
             card().show(&mut columns[0], |ui| {
                 ui.horizontal(|ui| {

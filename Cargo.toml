@@ -17,6 +17,7 @@ rfd = { version = "0.17", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+ureq = "3"
 wasapi = "0.28"
 windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }

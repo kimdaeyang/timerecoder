@@ -5,6 +5,7 @@ mod audio;
 mod clock;
 mod engine;
 mod schedule;
+mod studio;
 mod trim;
 
 fn main() -> eframe::Result {

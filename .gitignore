@@ -5,3 +5,6 @@
 *.wav.part
 *.mp3
 *.mp3.part
+*.key
+studio-cache-*.json
+/pc-packages/

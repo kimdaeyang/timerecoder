@@ -201,7 +201,12 @@ pub fn record(
 }
 
 pub fn ffmpeg() -> Command {
-    let mut command = Command::new("ffmpeg");
+    let binary = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("ffmpeg.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut command = Command::new(binary);
     command
         .creation_flags(0x0800_0000)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"]);

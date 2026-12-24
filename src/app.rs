@@ -63,6 +63,7 @@ struct State {
     archive_query: String,
     archive_open: bool,
     export_name: String,
+    logo: Option<egui::TextureHandle>,
 }
 
 struct ArchiveEntry {
@@ -283,6 +284,7 @@ impl State {
             archive_query: String::new(),
             archive_open: false,
             export_name: String::new(),
+            logo: None,
         })
     }
 
@@ -380,6 +382,14 @@ impl State {
                 }
             }
         }
+        let logo = self.logo.get_or_insert_with(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [128, 128],
+                include_bytes!("../assets/app-icon-128.rgba"),
+            );
+            ctx.load_texture("app-logo", image, egui::TextureOptions::LINEAR)
+        });
+        let logo_id = logo.id();
         let local = display_now.with_timezone(&self.display_zone());
         egui::TopBottomPanel::top("header")
             .frame(
@@ -389,6 +399,7 @@ impl State {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.image((logo_id, Vec2::splat(28.0)));
                     ui.label(
                         RichText::new("녹음 톡")
                             .size(22.0)
@@ -409,22 +420,6 @@ impl State {
                             self.editor_open = false;
                             self.settings_open = true;
                             self.message = None;
-                        }
-                        let owl = ui.visuals().dark_mode;
-                        if ui
-                            .add(
-                                egui::Button::new(if owl { "여우" } else { "부엉이" })
-                                    .min_size(Vec2::new(62.0, 0.0)),
-                            )
-                            .on_hover_text("라디오 컷 테마 전환")
-                            .clicked()
-                        {
-                            let mut next = self.config.clone();
-                            next.owl = !owl;
-                            match self.commit(next) {
-                                Ok(()) => Studio::apply(ctx, !owl),
-                                Err(err) => self.message = Some((format!("{err:#}"), true)),
-                            }
                         }
                         if ui.button("구간 편집").clicked() {
                             self.settings_open = false;
@@ -982,6 +977,7 @@ impl State {
             self.device_settings(ui);
             self.storage(ui);
         });
+        self.theme_settings(ui);
         self.version_row(ui);
         if !self.active.is_empty() && self.preview.is_none() {
             ui.colored_label(
@@ -1277,6 +1273,23 @@ impl State {
                     .color(Studio::get(ui).muted),
             );
         });
+    }
+
+    fn theme_settings(&mut self, ui: &mut egui::Ui) {
+        let mut dark = ui.visuals().dark_mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("테마");
+            ui.selectable_value(&mut dark, false, "라이트");
+            ui.selectable_value(&mut dark, true, "다크");
+        });
+        if dark != ui.visuals().dark_mode {
+            let mut next = self.config.clone();
+            next.owl = dark;
+            match self.commit(next) {
+                Ok(()) => Studio::apply(ui.ctx(), dark),
+                Err(err) => self.message = Some((format!("{err:#}"), true)),
+            }
+        }
     }
 
     fn version_row(&mut self, ui: &mut egui::Ui) {
@@ -1973,6 +1986,8 @@ mod tests {
         assert!(state.settings_open);
         assert!(form.iter().any(|(text, _)| text.contains("녹음 장치")));
         assert!(form.iter().any(|(text, _)| text.contains("방송 이름")));
+        assert!(form.iter().any(|(text, _)| text.contains("라이트")));
+        assert!(form.iter().any(|(text, _)| text.contains("다크")));
         assert!(
             form.iter()
                 .any(|(text, _)| text.contains(&format!("v{}", updater::CURRENT_VERSION)))

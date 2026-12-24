@@ -13,6 +13,8 @@ mod theme;
 mod trim;
 mod updater;
 
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/app-icon-128.rgba");
+
 fn main() -> eframe::Result {
     updater::cleanup_old();
     let preview = std::env::args_os().any(|s| s == "--preview")
@@ -33,7 +35,12 @@ fn main() -> eframe::Result {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([940.0, 700.0])
-                .with_min_inner_size([700.0, 530.0]),
+                .with_min_inner_size([700.0, 530.0])
+                .with_icon(egui::IconData {
+                    rgba: APP_ICON_RGBA.to_vec(),
+                    width: 128,
+                    height: 128,
+                }),
             ..Default::default()
         },
         Box::new(move |context| Ok(Box::new(app::RecorderApp::new(context, preview)))),

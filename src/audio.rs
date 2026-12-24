@@ -41,9 +41,6 @@ pub fn record(
     duration: Duration,
     stop: &AtomicBool,
 ) -> Result<Option<Saved>> {
-    if path.try_exists()? {
-        return Ok(None);
-    }
     if stop.load(Ordering::Relaxed) {
         return Ok(None);
     }
@@ -154,15 +151,33 @@ fn encode(
             uuid::Uuid::new_v4().simple()
         ))
     };
-    if let Err(error) = part.persist_noclobber(&target) {
-        let path = error.path.keep()?;
-        return Err(error.error)
-            .with_context(|| format!("MP3 저장 실패 · 임시 파일 {}", path.display()));
-    }
+    let target = publish(part, &target)?;
     Ok(Some(Saved {
         path: target,
         warning,
     }))
+}
+
+// Distinct reservations can share an hour. Claim each name atomically at completion.
+fn publish(mut part: tempfile::TempPath, target: &Path) -> Result<PathBuf> {
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    let mut candidate = target.to_owned();
+    let mut number = 1_u64;
+    loop {
+        match part.persist_noclobber(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                part = error.path;
+                number += 1;
+                candidate = target.with_file_name(format!("{stem}_{number}.mp3"));
+            }
+            Err(error) => {
+                let path = error.path.keep()?;
+                return Err(error.error)
+                    .with_context(|| format!("MP3 저장 실패 · 임시 파일 {}", path.display()));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -322,6 +337,20 @@ fn qpc_at(target: Instant) -> Result<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_hour_archives_keep_both_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("2026122408_아침방송.mp3");
+        fs::write(&target, b"original")?;
+        let part = tempfile::NamedTempFile::new_in(dir.path())?.into_temp_path();
+        fs::write(&part, b"second")?;
+        let saved = publish(part, &target)?;
+        assert!(saved.ends_with("2026122408_아침방송_2.mp3"));
+        assert_eq!(fs::read(target)?, b"original");
+        assert_eq!(fs::read(saved)?, b"second");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires ffmpeg and ffprobe on PATH"]

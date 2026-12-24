@@ -125,10 +125,12 @@ impl Schedule {
             })
             .take(50)
             .collect::<String>();
-        let folder = format!("{} - {}", self.id.simple(), title.trim_matches(['.', ' ']));
+        let title = title.trim_matches(['.', ' ']);
+        let folder = format!("{} - {}", self.id.simple(), title);
         let local_time = occurrence.start.with_timezone(&self.timezone);
+        let name = if title.is_empty() { "방송" } else { title };
         root.join(folder)
-            .join(format!("{}.mp3", local_time.format("%Y-%m-%d_%H%M%S_%z")))
+            .join(format!("{}_{name}.mp3", local_time.format("%Y%m%d%H")))
     }
 }
 
@@ -206,15 +208,17 @@ mod tests {
     }
 
     #[test]
-    fn long_broadcasts_use_an_mp3_path_with_the_local_offset() {
+    fn archive_name_uses_local_start_hour_and_broadcast_name() {
         let mut item = schedule(Repeat::Once);
-        item.start = "01:00:00".parse().unwrap();
-        item.end = "13:00:00".parse().unwrap();
+        item.title = "아침방송".into();
+        item.first_date = "2026-12-24".parse().unwrap();
+        item.start = "08:30:00".parse().unwrap();
+        item.end = "20:30:00".parse().unwrap();
         item.validate().unwrap();
         let occurrence = item.on_date(item.first_date).unwrap();
         assert!(
             item.recording_path(std::path::Path::new("archive"), occurrence)
-                .ends_with("2026-01-07_010000_+0900.mp3")
+                .ends_with("2026122408_아침방송.mp3")
         );
     }
 

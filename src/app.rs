@@ -437,11 +437,10 @@ impl State {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let brand = ui.horizontal(|ui| {
-                        ui.image((logo_id, Vec2::splat(31.0)));
+                        ui.image((logo_id, Vec2::splat(34.0)));
                         ui.label(
                             RichText::new("녹음 톡")
-                                .size(23.0)
-                                .strong()
+                                .font(egui::FontId::new(25.0, FontFamily::Name("brand".into())))
                                 .color(studio.ink),
                         );
                     });
@@ -2107,8 +2106,15 @@ fn configure(ctx: &egui::Context) {
     });
     let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let font = Path::new(&windows).join("Fonts").join("malgun.ttf");
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "brand".into(),
+        FontData::from_static(include_bytes!("../assets/brand-ko.ttf")).into(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("brand".into()), vec!["brand".into()]);
     if let Ok(bytes) = fs::read(font) {
-        let mut fonts = FontDefinitions::default();
         let name = "malgun".to_owned();
         fonts
             .font_data
@@ -2116,8 +2122,8 @@ fn configure(ctx: &egui::Context) {
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts.families.entry(family).or_default().push(name.clone());
         }
-        ctx.set_fonts(fonts);
     }
+    ctx.set_fonts(fonts);
 }
 
 #[cfg(test)]

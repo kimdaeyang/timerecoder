@@ -17,9 +17,11 @@ const NTP_EPOCH_OFFSET: u64 = 2_208_988_800;
 
 #[derive(Clone)]
 pub struct Sample {
+    #[allow(dead_code)]
     pub server: &'static str,
     pub utc: DateTime<Utc>,
     pub received: Instant,
+    #[allow(dead_code)]
     pub round_trip: Duration,
 }
 

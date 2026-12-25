@@ -2009,12 +2009,11 @@ fn default_export_name(path: &Path) -> String {
 
 fn sanitize_filename(input: &str) -> String {
     let trimmed = input.trim();
-    let without_ext =
-        if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".mp3") {
-            &trimmed[..trimmed.len() - 4]
-        } else {
-            trimmed
-        };
+    let without_ext = trimmed
+        .len()
+        .checked_sub(4)
+        .filter(|&idx| trimmed.is_char_boundary(idx) && trimmed[idx..].eq_ignore_ascii_case(".mp3"))
+        .map_or(trimmed, |idx| &trimmed[..idx]);
     without_ext
         .chars()
         .map(|c| {
@@ -2368,6 +2367,12 @@ mod tests {
         assert_eq!(found[0].path, past);
 
         assert_eq!(default_export_name(&past), "2026122008_아침방송_편집");
+        assert_eq!(
+            sanitize_filename("2026122008_아침방송_편집"),
+            "2026122008_아침방송_편집"
+        );
+        assert_eq!(sanitize_filename("편집"), "편집");
+        assert_eq!(sanitize_filename("가"), "가");
         assert_eq!(sanitize_filename("  홍길동:인터뷰.MP3 "), "홍길동_인터뷰");
         assert_eq!(
             ensure_mp3_extension(PathBuf::from("12.24_홍길동")),

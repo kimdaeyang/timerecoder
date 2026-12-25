@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod auth;
 mod clock;
+mod deck;
 mod editor;
 mod engine;
 mod playback;
@@ -34,8 +35,8 @@ fn main() -> eframe::Result {
         },
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([940.0, 700.0])
-                .with_min_inner_size([700.0, 530.0])
+                .with_inner_size([720.0, 620.0])
+                .with_min_inner_size([660.0, 480.0])
                 .with_icon(egui::IconData {
                     rgba: APP_ICON_RGBA.to_vec(),
                     width: 128,

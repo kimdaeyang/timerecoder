@@ -24,7 +24,7 @@ use crate::{
     updater::{self, UpdateStatus},
 };
 
-use crate::{editor::Editor, theme::Studio};
+use crate::{deck, editor::Editor, theme::Studio};
 struct Active {
     title: String,
     start: DateTime<Utc>,
@@ -64,7 +64,7 @@ struct State {
     archive_open: bool,
     export_name: String,
     logo: Option<egui::TextureHandle>,
-    saved_window_height: Option<f32>,
+    home_needed_height: f32,
     settings_needed_height: f32,
 }
 
@@ -287,7 +287,7 @@ impl State {
             archive_open: false,
             export_name: String::new(),
             logo: None,
-            saved_window_height: None,
+            home_needed_height: 0.0,
             settings_needed_height: 0.0,
         })
     }
@@ -398,8 +398,9 @@ impl State {
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::new()
-                    .fill(studio.panel)
-                    .inner_margin(egui::Margin::symmetric(22, 14)),
+                    .fill(studio.canvas)
+                    .stroke(Stroke::new(1.0_f32, studio.border))
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -462,7 +463,7 @@ impl State {
         {
             self.settings_open = false;
         }
-        let modal_area = ctx.available_rect().shrink2(Vec2::new(22.0, 18.0));
+        let modal_area = ctx.available_rect().shrink2(Vec2::new(18.0, 14.0));
         let raw_slide =
             ctx.animate_bool_with_time(egui::Id::new("settings_slide"), self.settings_open, 0.24);
         let slide = raw_slide * raw_slide * (3.0 - 2.0 * raw_slide);
@@ -484,17 +485,15 @@ impl State {
                         ui.set_clip_rect(clip);
                         Frame::new()
                             .fill(studio.canvas)
-                            .inner_margin(egui::Margin::same(22))
+                            .inner_margin(egui::Margin::symmetric(20, 18))
                             .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("today")
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        if !self.settings_open && !self.editor_open {
-                                            self.feedback(ui);
-                                        }
-                                        self.dashboard(ui, &status, display_now, now.is_some());
-                                    });
+                                let content = ui.vertical(|ui| {
+                                    if !self.settings_open && !self.editor_open {
+                                        self.feedback(ui);
+                                    }
+                                    self.dashboard(ui, &status, display_now, now.is_some());
+                                });
+                                self.home_needed_height = content.response.rect.height();
                             });
                     });
                 }
@@ -505,7 +504,7 @@ impl State {
                         ui.set_clip_rect(clip);
                         Frame::new()
                             .fill(studio.canvas)
-                            .inner_margin(egui::Margin::same(22))
+                            .inner_margin(egui::Margin::symmetric(20, 18))
                             .show(ui, |ui| {
                                 let content = ui.vertical(|ui| {
                                     ui.heading("설정");
@@ -526,27 +525,26 @@ impl State {
                 }
             });
 
-        // Adjust window height only after the slide transition completes.
-        if self.settings_open && slide >= 0.999 && self.settings_needed_height > 0.0 {
-            let current = ctx.content_rect().size();
-            let max_h = ctx
-                .input(|i| i.viewport().monitor_size.map(|m| (m.y - 80.0).max(530.0)))
-                .unwrap_or(960.0);
-            let desired_h = (viewport_top + 52.0 + self.settings_needed_height).min(max_h);
-            if desired_h > current.y + 4.0 {
-                self.saved_window_height.get_or_insert(current.y);
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                    current.x, desired_h,
-                )));
-            }
-        } else if !self.settings_open
-            && slide <= 0.001
-            && let Some(restore_h) = self.saved_window_height.take()
+        // Auto-fit window height to content (only when slide transition is settled, never mid-slide).
+        let target_content = if self.settings_open && slide >= 0.999 {
+            Some(self.settings_needed_height)
+        } else if !self.settings_open && slide <= 0.001 {
+            Some(self.home_needed_height)
+        } else {
+            None
+        };
+        if let Some(content_h) = target_content
+            && content_h > 0.0
+            && !self.editor_open
         {
             let current = ctx.content_rect().size();
-            if (current.y - restore_h).abs() > 2.0 {
+            let max_h = ctx
+                .input(|i| i.viewport().monitor_size.map(|m| (m.y - 80.0).max(520.0)))
+                .unwrap_or(960.0);
+            let desired_h = (viewport_top + 60.0 + content_h).clamp(480.0, max_h);
+            if (desired_h - current.y).abs() > 4.0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                    current.x, restore_h,
+                    current.x, desired_h,
                 )));
             }
         }
@@ -609,51 +607,6 @@ impl State {
         synced: bool,
     ) {
         let zone = self.display_zone();
-        card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let time = if synced {
-                    now.with_timezone(&zone).format("%H:%M:%S").to_string()
-                } else {
-                    "—:—:—".into()
-                };
-                ui.label(RichText::new(time).size(35.0).strong());
-                ui.add_space(12.0);
-                let studio = Studio::get(ui);
-                let (channel_text, bg, fg) = match self.config.medium {
-                    Some(medium) => (medium.label(), studio.accent, studio.on_solid),
-                    None => ("직접 예약", studio.raised, studio.muted),
-                };
-                Frame::new()
-                    .fill(bg)
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(channel_text).strong().color(fg));
-                    });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if refresh_icon_button(ui, !status.syncing)
-                        .on_hover_text("시간 다시 동기화")
-                        .clicked()
-                    {
-                        self.engine.clock.refresh();
-                    }
-                    if status.syncing {
-                        ui.spinner();
-                    }
-                });
-            });
-            if !synced {
-                ui.colored_label(
-                    Studio::get(ui).warning,
-                    "표준시가 확인되면 예약 녹음이 시작될 수 있습니다.",
-                );
-            }
-            if let Some(error) = &status.error {
-                ui.colored_label(Studio::get(ui).warning, error);
-            }
-        });
-        ui.add_space(12.0);
         let endpoint = self.monitor.endpoints.read().unwrap().clone();
         let feed = self.engine.studio.snapshot.read().unwrap();
         let needs_feed = self
@@ -705,66 +658,116 @@ impl State {
             0.16,
         );
         let displayed_peak = level.max(current);
-        card(ui).show(ui, |ui| {
+
+        let studio = Studio::get(ui);
+        let reel_angle = if recording {
+            (ui.ctx().input(|i| i.time) as f32 * 1.45) % std::f32::consts::TAU
+        } else {
+            0.35
+        };
+        deck::deck_frame(studio).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 114.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    deck::cassette_window(ui, reel_angle, recording);
+                    ui.add_space(14.0);
+                    let time = if synced {
+                        now.with_timezone(&zone).format("%H:%M:%S").to_string()
+                    } else {
+                        "—:—:—".into()
+                    };
+                    deck::vfd_display(ui, &time, 34.0);
+                    ui.add_space(10.0);
+                    match self.config.medium {
+                        Some(medium) => deck::deck_badge(ui, medium.label(), true),
+                        None => deck::deck_badge(ui, "직접 예약", false),
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if deck::deck_refresh_button(ui, !status.syncing)
+                            .on_hover_text("시간 다시 동기화")
+                            .clicked()
+                        {
+                            self.engine.clock.refresh();
+                        }
+                        if status.syncing {
+                            ui.spinner();
+                        }
+                    });
+                },
+            );
+            ui.add_space(10.0);
+            let sep_rect = ui.available_rect_before_wrap();
+            ui.painter().hline(
+                sep_rect.x_range(),
+                sep_rect.top(),
+                Stroke::new(1.0_f32, studio.deck_border),
+            );
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                let color = if recording {
-                    Studio::get(ui).danger
+                let led_color = if recording {
+                    studio.led_red
                 } else if !synced || endpoint.error.is_some() || !self.encoder_ready || needs_feed {
-                    Studio::get(ui).warning
+                    studio.led_amber
                 } else {
-                    Studio::get(ui).primary
+                    studio.amber
                 };
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                ui.painter().circle_filled(
+                    dot_rect.center(),
+                    7.0,
+                    led_color.gamma_multiply(0.28),
+                );
+                ui.painter().circle_filled(dot_rect.center(), 4.5, led_color);
                 ui.label(
-                    RichText::new(format!("●  {label}"))
+                    RichText::new(label)
                         .strong()
-                        .size(20.0)
-                        .color(color),
+                        .size(18.0)
+                        .color(studio.deck_ink),
                 );
                 ui.add_space(10.0);
-                ui.label(RichText::new(&endpoint.selected).color(Studio::get(ui).muted));
+                ui.label(RichText::new(&endpoint.selected).color(studio.deck_muted));
             });
+            if !synced {
+                ui.colored_label(
+                    studio.led_amber,
+                    "표준시가 확인되면 예약 녹음이 시작될 수 있습니다.",
+                );
+            }
+            if let Some(error) = &status.error {
+                ui.colored_label(studio.led_amber, error);
+            }
             if !self.encoder_ready {
-                ui.colored_label(Studio::get(ui).warning, "FFmpeg MP3 인코더를 확인하세요.");
+                ui.colored_label(studio.led_amber, "FFmpeg MP3 인코더를 확인하세요.");
             }
             if let Some(error) = &endpoint.error {
-                ui.colored_label(Studio::get(ui).warning, error);
+                ui.colored_label(studio.led_amber, error);
             }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(if self.preview.is_some() && recording {
-                    "모의 레벨"
-                } else if recording {
-                    "녹음 레벨"
-                } else {
-                    "입력 레벨"
-                });
-                meter(ui, displayed_peak);
-            });
+            ui.add_space(6.0);
+            let meter_label = if self.preview.is_some() && recording {
+                "모의 레벨"
+            } else if recording {
+                "녹음 레벨"
+            } else {
+                "입력 레벨"
+            };
+            deck::led_vu_meter(ui, meter_label, displayed_peak);
         });
-        ui.add_space(14.0);
-        ui.horizontal_wrapped(|ui| {
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
             ui.heading(if self.preview_day == 1 {
                 "내일의 녹음 예약"
             } else {
                 "오늘의 녹음 예약"
             });
             if let Some(medium) = self.config.medium {
-                ui.label(
-                    RichText::new(medium.label())
-                        .strong()
-                        .color(Studio::get(ui).accent),
-                );
+                deck::inline_badge(ui, medium.label());
                 if feed.loading {
                     ui.spinner();
                 }
                 if feed.cached && !needs_feed {
                     ui.colored_label(Studio::get(ui).warning, "마지막 편성표 사용 중");
-                } else if let Some(time) = feed.updated {
-                    ui.colored_label(
-                        Studio::get(ui).muted,
-                        format!("{} 편성 확인", time.with_timezone(&zone).format("%H:%M:%S")),
-                    );
                 }
             } else {
                 ui.label(RichText::new("직접 예약").color(Studio::get(ui).muted));
@@ -817,8 +820,8 @@ impl State {
             rows.push((job.start, job.end, &job.title, state));
         }
         rows.sort_by_key(|row| row.0);
-        card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        deck::jcard(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             if rows.is_empty() && needs_feed {
                 ui.colored_label(
                     Studio::get(ui).warning,
@@ -827,50 +830,60 @@ impl State {
             } else if rows.is_empty() {
                 ui.colored_label(Studio::get(ui).muted, "오늘 남은 예약이 없습니다.");
             }
-            egui::ScrollArea::vertical()
-                .id_salt("lineup")
-                .max_height(250.0)
-                .show(ui, |ui| {
-                    for (index, (start, end, title, state)) in rows.into_iter().enumerate() {
-                        if index > 0 {
-                            ui.separator();
-                        }
-                        let start = start.with_timezone(&zone);
-                        let end = end.with_timezone(&zone);
-                        let offset = (end.date_naive() - start.date_naive()).num_days();
-                        let day = if offset > 0 {
-                            format!(" +{offset}일")
-                        } else {
-                            String::new()
-                        };
-                        ui.horizontal(|ui| {
-                            let color = match state {
-                                "녹음 중" => Studio::get(ui).danger,
-                                "녹음 대기 중" => Studio::get(ui).primary,
-                                _ => Studio::get(ui).warning,
-                            };
-                            ui.add_sized(
-                                [168.0, 29.0],
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} – {}{}",
-                                        start.format("%H:%M:%S"),
-                                        end.format("%H:%M:%S"),
-                                        day
-                                    ))
-                                    .color(Studio::get(ui).muted),
-                                ),
+            for (index, (start, end, title, state)) in rows.into_iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                let start = start.with_timezone(&zone);
+                let end = end.with_timezone(&zone);
+                let offset = (end.date_naive() - start.date_naive()).num_days();
+                let day = if offset > 0 {
+                    format!(" +{offset}일")
+                } else {
+                    String::new()
+                };
+                ui.horizontal(|ui| {
+                    let color = match state {
+                        "녹음 중" => Studio::get(ui).danger,
+                        "녹음 대기 중" => Studio::get(ui).accent,
+                        _ => Studio::get(ui).warning,
+                    };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(112.0, 25.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} – {}{}",
+                                    start.format("%H:%M"),
+                                    end.format("%H:%M"),
+                                    day
+                                ))
+                                .color(Studio::get(ui).muted),
                             );
-                            ui.add_sized(
-                                [(ui.available_width() - 124.0).max(50.0), 29.0],
-                                egui::Label::new(RichText::new(title).strong().size(16.0))
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((ui.available_width() - 118.0).max(60.0), 25.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(title).strong().size(15.0))
                                     .truncate(),
                             )
                             .on_hover_text(title);
-                            ui.colored_label(color, state);
-                        });
-                    }
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(color, state);
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 5.0, color.gamma_multiply(0.25));
+                        ui.painter().circle_filled(dot.center(), 3.2, color);
+                    });
                 });
+            }
         });
         ui.add_space(15.0);
         drop(feed);
@@ -887,12 +900,12 @@ impl State {
             });
         });
         let mut open = None;
-        card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        deck::jcard(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             if self.events.is_empty() {
                 ui.colored_label(Studio::get(ui).muted, "완료된 녹음이 없습니다.");
             }
-            for (index, notice) in self.events.iter().enumerate() {
+            for (index, notice) in self.events.iter().take(5).enumerate() {
                 if index > 0 {
                     ui.separator();
                 }
@@ -915,7 +928,7 @@ impl State {
                         .add_enabled(
                             self.edit_job.is_none(),
                             egui::Button::new(RichText::new(label).color(color))
-                                .min_size(Vec2::new(ui.available_width(), 32.0))
+                                .min_size(Vec2::new(ui.available_width(), 28.0))
                                 .frame(false),
                         )
                         .on_hover_text(path.display().to_string())
@@ -1014,7 +1027,7 @@ impl State {
         });
         setting_row(ui, "녹음 장치", |ui| {
             egui::ComboBox::from_id_salt("endpoint")
-                .width(340.0)
+                .width(280.0)
                 .selected_text(name)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut selected, None, "Windows 기본 출력 장치");
@@ -1038,8 +1051,7 @@ impl State {
     }
 
     fn schedules(&mut self, ui: &mut egui::Ui, now: Option<DateTime<Utc>>) {
-        card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        deck::jcard(ui, |ui| {
             ui.add_enabled_ui(self.active.is_empty() || self.preview.is_some(), |ui| {
                 self.medium_settings(ui);
                 ui.add_space(6.0);
@@ -1065,8 +1077,7 @@ impl State {
         });
         ui.add_space(14.0);
         if let Some(medium) = self.config.medium {
-            card(ui).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            deck::jcard(ui, |ui| {
                 ui.heading(format!("{} 편성표", medium.label()));
                 let feed = self.engine.studio.snapshot.read().unwrap();
                 if let Some(error) = &feed.error {
@@ -1108,7 +1119,7 @@ impl State {
             return;
         }
         ui.columns(2, |columns| {
-            card(&columns[0]).show(&mut columns[0], |ui| {
+            deck::jcard(&mut columns[0], |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("예약 목록");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1218,7 +1229,7 @@ impl State {
                     }
                 }
             });
-            card(&columns[1]).show(&mut columns[1], |ui| self.form(ui, now));
+            deck::jcard(&mut columns[1], |ui| self.form(ui, now));
         });
     }
 
@@ -1426,7 +1437,7 @@ impl State {
 
     fn trimming(&mut self, ui: &mut egui::Ui) {
         let mut pick = None;
-        card(ui).show(ui, |ui| {
+        deck::jcard(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("파형 편집");
                 if ui
@@ -1845,44 +1856,10 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui
     let response = ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
-            .desired_width(192.0),
+            .desired_width(156.0),
     );
     ui.end_row();
     response
-}
-
-fn meter(ui: &mut egui::Ui, peak: f32) {
-    let db = 20.0 * peak.log10();
-    let fraction = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new((ui.available_width() - 100.0).max(48.0), 13.0),
-        egui::Sense::hover(),
-    );
-    let count = (rect.width() / 8.0).floor().max(1.0) as usize;
-    let step = rect.width() / count as f32;
-    for index in 0..count {
-        let value = index as f32 / count as f32;
-        let color = if value >= fraction {
-            Studio::get(ui).border
-        } else if value >= 0.95 {
-            Studio::get(ui).danger
-        } else if value >= 0.8 {
-            Studio::get(ui).warning
-        } else {
-            Studio::get(ui).primary
-        };
-        let pos = rect.min + Vec2::new(index as f32 * step, 0.0);
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(pos, Vec2::new(step - 2.0, rect.height())),
-            1.0,
-            color,
-        );
-    }
-    ui.label(if peak > 0.001 {
-        format!("{db:.1} dBFS")
-    } else {
-        "–∞ dBFS".to_owned()
-    });
 }
 
 fn setting_row(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -1893,58 +1870,6 @@ fn setting_row(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut eg
         );
         ui.horizontal_wrapped(add_contents);
     });
-}
-
-fn card(ui: &egui::Ui) -> Frame {
-    Frame::new()
-        .fill(Studio::get(ui).panel)
-        .stroke(Stroke::new(1.0_f32, Studio::get(ui).border))
-        .corner_radius(12)
-        .inner_margin(egui::Margin::same(15))
-}
-
-fn refresh_icon_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
-    let visuals = if enabled {
-        ui.style().interact(&response)
-    } else {
-        &ui.style().visuals.widgets.noninteractive
-    };
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        6.0,
-        visuals.bg_fill,
-        visuals.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    let center = rect.center();
-    let radius = 6.2_f32;
-    let color = if enabled {
-        Studio::get(ui).ink
-    } else {
-        Studio::get(ui).muted
-    };
-    let stroke = Stroke::new(1.6_f32, color);
-    let steps = 18;
-    let start = -std::f32::consts::FRAC_PI_4;
-    let sweep = std::f32::consts::TAU * 0.78;
-    let points: Vec<egui::Pos2> = (0..=steps)
-        .map(|i| {
-            let angle = start + sweep * (i as f32 / steps as f32);
-            center + Vec2::new(angle.cos() * radius, angle.sin() * radius)
-        })
-        .collect();
-    painter.add(egui::Shape::line(points, stroke));
-    let tip = center + Vec2::new(start.cos() * radius, start.sin() * radius);
-    painter.line_segment([tip, tip + Vec2::new(-4.5, -0.5)], stroke);
-    painter.line_segment([tip, tip + Vec2::new(0.5, -4.5)], stroke);
-    response
 }
 
 fn primary<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {

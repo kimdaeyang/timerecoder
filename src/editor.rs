@@ -1,4 +1,4 @@
-use crate::{playback::Playback, theme::Studio, trim::Waveform};
+use crate::{deck, playback::Playback, theme::Studio, trim::Waveform};
 use eframe::egui::{self, Align2, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2};
 use std::{
     path::PathBuf,
@@ -194,64 +194,70 @@ impl Editor {
         if !focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
             self.undo();
         }
-        ui.horizontal_wrapped(|ui| {
-            let button = if self.player.is_some() {
-                "일시정지"
-            } else {
-                "재생"
-            };
-            if ui
-                .add_enabled(
-                    !blocked,
-                    egui::Button::new(RichText::new(button).strong().color(t.on_solid))
-                        .fill(t.primary)
-                        .min_size(Vec2::new(80., 31.)),
-                )
-                .on_hover_text("Space · 재생 / 일시정지")
-                .clicked()
-                || (!blocked && hotkey == Some(Key::Space))
-            {
-                if self.player.is_some() {
-                    self.stop()
-                } else {
-                    self.listen()
-                }
-            }
-            if ui
-                .button("처음으로")
-                .on_hover_text("남긴 구간의 첫 위치로 이동")
-                .clicked()
-            {
-                self.seek(self.first, false);
-                self.view.start = self.first.min(total - self.view.span);
-            }
-            ui.label(
-                RichText::new(timestamp(self.cursor))
-                    .monospace()
-                    .size(19.)
-                    .strong()
-                    .color(t.accent),
-            );
-            ui.label(
-                RichText::new(format!("/ {}", timestamp(total)))
-                    .monospace()
-                    .color(t.muted),
-            );
-            ui.separator();
-            if ui.button("−").on_hover_text("축소").clicked() {
-                self.view.zoom(0.5, 0.67, total);
-            }
-            ui.label(format!("{:.1}×", total / self.view.span));
-            if ui.button("＋").on_hover_text("확대").clicked() {
-                self.view.zoom(0.5, 1.5, total);
-            }
-            if ui.button("전체 보기").clicked() {
-                self.view = View {
-                    start: 0.,
-                    span: total,
-                };
-            }
-        });
+        deck::deck_frame(t)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let button = if self.player.is_some() {
+                        "일시정지"
+                    } else {
+                        "재생"
+                    };
+                    if ui
+                        .add_enabled(
+                            !blocked,
+                            egui::Button::new(
+                                RichText::new(button)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(28, 22, 18)),
+                            )
+                            .fill(t.amber)
+                            .min_size(Vec2::new(80., 31.)),
+                        )
+                        .on_hover_text("Space · 재생 / 일시정지")
+                        .clicked()
+                        || (!blocked && hotkey == Some(Key::Space))
+                    {
+                        if self.player.is_some() {
+                            self.stop()
+                        } else {
+                            self.listen()
+                        }
+                    }
+                    if ui
+                        .button("처음으로")
+                        .on_hover_text("남긴 구간의 첫 위치로 이동")
+                        .clicked()
+                    {
+                        self.seek(self.first, false);
+                        self.view.start = self.first.min(total - self.view.span);
+                    }
+                    deck::vfd_display(ui, &timestamp(self.cursor), 16.0);
+                    ui.label(
+                        RichText::new(format!("/ {}", timestamp(total)))
+                            .monospace()
+                            .color(t.deck_muted),
+                    );
+                    ui.separator();
+                    if ui.button("−").on_hover_text("축소").clicked() {
+                        self.view.zoom(0.5, 0.67, total);
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.1}×", total / self.view.span)).color(t.deck_ink),
+                    );
+                    if ui.button("＋").on_hover_text("확대").clicked() {
+                        self.view.zoom(0.5, 1.5, total);
+                    }
+                    if ui.button("전체 보기").clicked() {
+                        self.view = View {
+                            start: 0.,
+                            span: total,
+                        };
+                    }
+                });
+            });
+        ui.add_space(6.0);
         if blocked {
             ui.colored_label(t.warning, "녹음이 끝나면 미리들을 수 있습니다.");
         }
@@ -507,9 +513,9 @@ impl Editor {
                 if (area.left()..=area.right()).contains(&gx) {
                     let active = hovered_snap == Some(guide);
                     let color = if active {
-                        t.warning
+                        t.amber
                     } else {
-                        t.warning.gamma_multiply(0.55)
+                        t.amber.gamma_multiply(0.55)
                     };
                     paint.vline(
                         gx,
@@ -581,9 +587,9 @@ impl Editor {
                 timestamp(hover_time),
                 FontId::monospace(12.),
                 if hovered_snap.is_some() {
-                    t.warning
+                    t.amber
                 } else {
-                    t.ink
+                    t.deck_ink
                 },
             );
         }

@@ -84,6 +84,6 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 cargo test --locked
 ```
 
-실행 파일은 `target\x86_64-pc-windows-msvc\release\timerecoder.exe`입니다. 예약과 저장 경로는 `%LOCALAPPDATA%\timerecoder\config.json`에 저장합니다. Windows 재부팅 후에는 앱을 다시 실행해야 예약이 동작합니다.
+실행 파일은 `target\x86_64-pc-windows-msvc\release\timerecoder.exe`입니다. 예약과 저장 경로는 `%LOCALAPPDATA%\timerecoder\config.json`에 저장합니다. 설정에서 Windows 로그인 시 자동 실행을 켜면 로그인 후 예약 녹음이 재개됩니다. 창을 닫아도 트레이에서 녹음이 계속됩니다. 아이콘을 클릭하면 창이 열리고 우클릭 메뉴에서 종료할 수 있습니다.
 
 NTP 연결, Windows 오디오 장치 초기화, FFmpeg 내보내기를 현재 PC에서 확인하려면 `cargo test --locked -- --ignored --nocapture`를 실행합니다. 이 테스트는 녹음 스트림을 시작하지 않습니다.

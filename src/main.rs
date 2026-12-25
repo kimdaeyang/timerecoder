@@ -9,8 +9,10 @@ mod editor;
 mod engine;
 mod playback;
 mod schedule;
+mod startup;
 mod studio;
 mod theme;
+mod tray;
 mod trim;
 mod updater;
 
@@ -34,8 +36,9 @@ fn main() -> eframe::Result {
             "녹음 톡"
         },
         eframe::NativeOptions {
+            centered: true,
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([720.0, 620.0])
+                .with_inner_size([760.0, 720.0])
                 .with_min_inner_size([660.0, 480.0])
                 .with_icon(egui::IconData {
                     rgba: APP_ICON_RGBA.to_vec(),

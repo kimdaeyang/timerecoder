@@ -29,27 +29,30 @@ const DRAIN: Duration = Duration::from_millis(150);
 pub const MAX_LATE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
-pub struct Peak(AtomicU32);
+pub struct Peak([AtomicU32; 2]);
 
 impl Peak {
-    fn observe(&self, amplitude: f32) {
-        self.0
-            .fetch_max(amplitude.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    fn observe(&self, values: &[f32]) {
+        let Some(&left) = values.first() else { return };
+        let right = values.get(1).copied().unwrap_or(left);
+        for (slot, value) in self.0.iter().zip([left, right]) {
+            slot.fetch_max(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn observe_pcm(&self, bytes: &[u8]) {
-        let peak = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| i16::from_le_bytes(*pair).unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        self.observe(f32::from(peak) / 32768.0);
+        let mut peaks = [0u16; 2];
+        for &[a, b, c, d] in bytes.as_chunks::<4>().0 {
+            peaks[0] = peaks[0].max(i16::from_le_bytes([a, b]).unsigned_abs());
+            peaks[1] = peaks[1].max(i16::from_le_bytes([c, d]).unsigned_abs());
+        }
+        self.observe(&peaks.map(|v| f32::from(v) / 32768.0));
     }
 
-    pub fn take(&self) -> f32 {
-        f32::from_bits(self.0.swap(0, Ordering::Relaxed))
+    pub fn take(&self) -> [f32; 2] {
+        self.0
+            .each_ref()
+            .map(|slot| f32::from_bits(slot.swap(0, Ordering::Relaxed)))
     }
 }
 
@@ -113,7 +116,7 @@ fn endpoint(enumerator: &DeviceEnumerator, id: Option<&str>) -> Result<Device> {
     Ok(device)
 }
 
-// Endpoint metering exposes only a peak value. No capture stream is opened while idle.
+// Read channel peaks from the endpoint meter. No capture stream is opened while idle.
 fn monitor(
     mut selected: Option<String>,
     changes: mpsc::Receiver<Option<String>>,
@@ -147,8 +150,8 @@ fn monitor(
         // Re-resolve the Windows default and hot-plugged devices periodically.
         for _ in 0..100 {
             if let Ok(current) = &meter {
-                match current.get_peak_value() {
-                    Ok(value) => peak.observe(value),
+                match current.get_channels_peak_values() {
+                    Ok(values) => peak.observe(&values),
                     Err(error) => {
                         shared.write().unwrap().error = Some(error.to_string());
                         // Keep polling for device changes without spinning on an invalid endpoint.
@@ -605,9 +608,11 @@ mod tests {
         let peak = Peak::default();
         peak.observe_pcm(&[0, 0, 0, 128]);
         peak.observe_pcm(&[0, 64, 0, 0]);
-        assert_eq!(peak.take(), 1.0);
-        assert_eq!(peak.take(), 0.0);
+        assert_eq!(peak.take(), [0.5, 1.0]);
+        assert_eq!(peak.take(), [0.0, 0.0]);
         peak.observe_pcm(&[0, 64, 0, 0]);
-        assert_eq!(peak.take(), 0.5);
+        assert_eq!(peak.take(), [0.5, 0.0]);
+        peak.observe(&[0.25]);
+        assert_eq!(peak.take(), [0.25, 0.25]);
     }
 }

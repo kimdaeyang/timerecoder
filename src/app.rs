@@ -33,6 +33,7 @@ struct Active {
 }
 
 pub struct RecorderApp {
+    tray: Option<crate::tray::Tray>,
     state: Result<State>,
 }
 
@@ -45,6 +46,7 @@ struct State {
     config: Config,
     engine: Engine,
     local_zone: Tz,
+    startup: Option<Result<bool, String>>,
     settings_open: bool,
     editor_open: bool,
     monitor: audio::Monitor,
@@ -64,6 +66,9 @@ struct State {
     archive_open: bool,
     export_name: String,
     logo: Option<egui::TextureHandle>,
+    cassette: Option<egui::TextureHandle>,
+    metal: Option<egui::TextureHandle>,
+    initial_fit: bool,
     home_needed_height: f32,
     settings_needed_height: f32,
 }
@@ -168,14 +173,37 @@ impl RecorderApp {
         if state.as_ref().is_ok_and(|state| state.config.owl) {
             Studio::apply(&context.egui_ctx, true);
         }
-        Self { state }
+        let mut state = state;
+        let mut tray = None;
+        if !preview && let Ok(app) = &mut state {
+            match crate::tray::Tray::new(context) {
+                Ok(icon) => tray = Some(icon),
+                Err(error) => {
+                    app.message = Some((
+                        format!("트레이 아이콘 생성 실패 · 닫으면 앱이 종료됩니다. {error}"),
+                        true,
+                    ))
+                }
+            }
+        }
+        Self { state, tray }
     }
 }
 
 impl eframe::App for RecorderApp {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         match &mut self.state {
-            Ok(state) => state.show(ctx),
+            Ok(state) => {
+                if !state.restarting
+                    && let Some(tray) = &mut self.tray
+                    && tray.update(ctx)
+                {
+                    state.poll();
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                    return;
+                }
+                state.show(ctx);
+            }
             Err(error) => {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.heading("녹음 톡");
@@ -268,6 +296,7 @@ impl State {
             config,
             engine,
             local_zone,
+            startup: None,
             settings_open: false,
             editor_open: false,
             monitor,
@@ -287,6 +316,9 @@ impl State {
             archive_open: false,
             export_name: String::new(),
             logo: None,
+            cassette: None,
+            metal: None,
+            initial_fit: true,
             home_needed_height: 0.0,
             settings_needed_height: 0.0,
         })
@@ -405,12 +437,12 @@ impl State {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let brand = ui.horizontal(|ui| {
-                        ui.image((logo_id, Vec2::splat(28.0)));
+                        ui.image((logo_id, Vec2::splat(31.0)));
                         ui.label(
                             RichText::new("녹음 톡")
-                                .size(22.0)
+                                .size(23.0)
                                 .strong()
-                                .color(studio.accent),
+                                .color(studio.ink),
                         );
                     });
                     if ui
@@ -423,7 +455,7 @@ impl State {
                         .clicked()
                     {
                         self.settings_open = false;
-                        self.editor_open = false;
+                        self.close_editor();
                     }
                     ui.add_space(12.0);
                     ui.label(
@@ -436,13 +468,9 @@ impl State {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(primary(ui, "설정")).clicked() {
-                            self.editor_open = false;
+                            self.close_editor();
                             self.settings_open = !self.settings_open;
-                            if self.settings_open
-                                && let Some(editor) = &mut self.editor
-                            {
-                                editor.stop();
-                            }
+                            self.startup = None;
                             self.message = None;
                         }
                         if ui.button("편집").clicked() {
@@ -457,16 +485,27 @@ impl State {
                     });
                 });
             });
-        if self.settings_open
+        if (self.settings_open || self.editor_open)
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             self.settings_open = false;
+            self.close_editor();
         }
-        let modal_area = ctx.available_rect().shrink2(Vec2::new(18.0, 14.0));
-        let raw_slide =
-            ctx.animate_bool_with_time(egui::Id::new("settings_slide"), self.settings_open, 0.24);
-        let slide = raw_slide * raw_slide * (3.0 - 2.0 * raw_slide);
+        // The editor enters from below, settings from the right.
+        const SLIDE_SECONDS: f32 = 0.4;
+        let editor_slide = ctx.animate_bool_with_time(
+            egui::Id::new("editor_slide"),
+            self.editor_open,
+            SLIDE_SECONDS,
+        );
+        let settings_slide = ctx.animate_bool_with_time(
+            egui::Id::new("settings_slide"),
+            self.settings_open,
+            SLIDE_SECONDS,
+        );
+        let raw_slide = settings_slide - editor_slide;
+        let slide = raw_slide * raw_slide.abs() * (3.0 - 2.0 * raw_slide.abs());
         let mut viewport_top = 0.0_f32;
         egui::CentralPanel::default()
             .frame(
@@ -478,8 +517,11 @@ impl State {
                 let viewport = ui.max_rect();
                 viewport_top = viewport.top();
                 let width = viewport.width();
-                if slide < 0.999 {
-                    let home_rect = viewport.translate(Vec2::new(-slide * width, 0.0));
+                if slide.abs() < 0.999 {
+                    let home_rect = viewport.translate(Vec2::new(
+                        -slide.max(0.0) * width,
+                        slide.min(0.0) * viewport.height(),
+                    ));
                     let clip = viewport.intersect(home_rect);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(home_rect), |ui| {
                         ui.set_clip_rect(clip);
@@ -496,6 +538,48 @@ impl State {
                                 self.home_needed_height = content.response.rect.height();
                             });
                     });
+                }
+                if slide < -0.001 || self.editor_open {
+                    let editor_rect =
+                        viewport.translate(Vec2::new(0.0, (1.0 + slide) * viewport.height()));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(editor_rect), |ui| {
+                        ui.set_clip_rect(viewport.intersect(editor_rect));
+                        Frame::new()
+                            .fill(studio.canvas)
+                            .inner_margin(egui::Margin::symmetric(20, 18))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.heading("녹음 파일 편집");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("닫기").clicked() {
+                                                self.close_editor();
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("editor_page")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if !self.editor_open {
+                                            ui.disable();
+                                        }
+                                        self.feedback(ui);
+                                        self.trimming(ui);
+                                    });
+                            });
+                    });
+                    if slide > -0.999 {
+                        ui.painter().hline(
+                            viewport.x_range(),
+                            editor_rect.top(),
+                            Stroke::new(1.0_f32, studio.border),
+                        );
+                    }
                 }
                 if slide > 0.001 || self.settings_open {
                     let settings_rect = viewport.translate(Vec2::new((1.0 - slide) * width, 0.0));
@@ -528,7 +612,7 @@ impl State {
         // Auto-fit window height to content (only when slide transition is settled, never mid-slide).
         let target_content = if self.settings_open && slide >= 0.999 {
             Some(self.settings_needed_height)
-        } else if !self.settings_open && slide <= 0.001 {
+        } else if !self.settings_open && slide.abs() <= 0.001 {
             Some(self.home_needed_height)
         } else {
             None
@@ -542,39 +626,31 @@ impl State {
                 .input(|i| i.viewport().monitor_size.map(|m| (m.y - 80.0).max(520.0)))
                 .unwrap_or(960.0);
             let desired_h = (viewport_top + 60.0 + content_h).clamp(480.0, max_h);
+            let initial_fit = std::mem::take(&mut self.initial_fit);
             if (desired_h - current.y).abs() > 4.0 {
+                // Keep the startup center fixed when the dashboard first resizes.
+                if initial_fit && let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                    let offset = (current.y - desired_h) * 0.5;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                        outer.min + Vec2::new(0.0, offset),
+                    ));
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
                     current.x, desired_h,
                 )));
             }
         }
 
-        let window_frame = Frame::window(&ctx.style()).inner_margin(egui::Margin::same(16));
-        let mut edit = self.editor_open;
-        egui::Window::new("녹음 파일 편집")
-            .open(&mut edit)
-            .collapsible(false)
-            .frame(window_frame)
-            .constrain_to(modal_area)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(modal_area.center())
-            .default_size(Vec2::new(
-                modal_area.width().min(860.0),
-                modal_area.height().min(520.0),
-            ))
-            .min_width(520.0_f32.min(modal_area.width()))
-            .max_size(modal_area.size())
-            .id(egui::Id::new("waveform editor"))
-            .vscroll(true)
-            .show(ctx, |ui| {
-                self.feedback(ui);
-                ui.add_enabled_ui(!self.settings_open, |ui| self.trimming(ui));
-            });
-        if !edit && let Some(editor) = &mut self.editor {
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn close_editor(&mut self) {
+        if self.editor_open
+            && let Some(editor) = &mut self.editor
+        {
             editor.stop();
         }
-        self.editor_open = edit;
-        ctx.request_repaint_after(Duration::from_millis(50));
+        self.editor_open = false;
     }
 
     fn feedback(&self, ui: &mut egui::Ui) {
@@ -599,13 +675,7 @@ impl State {
         }
     }
 
-    fn dashboard(
-        &mut self,
-        ui: &mut egui::Ui,
-        status: &Status,
-        now: DateTime<Utc>,
-        synced: bool,
-    ) {
+    fn dashboard(&mut self, ui: &mut egui::Ui, status: &Status, now: DateTime<Utc>, synced: bool) {
         let zone = self.display_zone();
         let endpoint = self.monitor.endpoints.read().unwrap().clone();
         let feed = self.engine.studio.snapshot.read().unwrap();
@@ -618,11 +688,13 @@ impl State {
             .values()
             .any(|job| now >= job.start && now < job.end);
         let incoming = self.monitor.peak.take();
-        let mut captured = 0.0_f32;
+        let mut captured = [0.0_f32; 2];
         for job in self.active.values() {
             let value = job.peak.take();
             if now >= job.start && now < job.end {
-                captured = captured.max(value);
+                for (channel, peak) in captured.iter_mut().zip(value) {
+                    *channel = channel.max(peak);
+                }
             }
         }
         let label = if recording {
@@ -646,18 +718,20 @@ impl State {
         };
         let level = if self.preview.is_some() && recording {
             let time = ui.ctx().input(|i| i.time) as f32;
-            0.045 + 0.6 * (time * 3.7).sin().powi(4)
+            [3.7_f32, 2.9].map(|rate| 0.045 + 0.6 * (time * rate).sin().powi(4))
         } else if recording {
             captured
         } else {
             incoming
         };
-        let current = ui.ctx().animate_value_with_time(
-            egui::Id::new(("meter decay", recording)),
-            level,
-            0.16,
-        );
-        let displayed_peak = level.max(current);
+        let displayed_peak = std::array::from_fn(|channel| {
+            let current = ui.ctx().animate_value_with_time(
+                egui::Id::new(("meter decay", recording, channel)),
+                level[channel],
+                0.16,
+            );
+            level[channel].max(current)
+        });
 
         let studio = Studio::get(ui);
         let reel_angle = if recording {
@@ -665,95 +739,153 @@ impl State {
         } else {
             0.35
         };
-        deck::deck_frame(studio).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), 114.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    deck::cassette_window(ui, reel_angle, recording);
-                    ui.add_space(14.0);
-                    let time = if synced {
-                        now.with_timezone(&zone).format("%H:%M:%S").to_string()
-                    } else {
-                        "—:—:—".into()
-                    };
-                    deck::vfd_display(ui, &time, 34.0);
-                    ui.add_space(10.0);
-                    match self.config.medium {
-                        Some(medium) => deck::deck_badge(ui, medium.label(), true),
-                        None => deck::deck_badge(ui, "직접 예약", false),
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if deck::deck_refresh_button(ui, !status.syncing)
-                            .on_hover_text("시간 다시 동기화")
-                            .clicked()
+        deck::deck_frame(studio)
+            .corner_radius(10)
+            .inner_margin(egui::Margin {
+                bottom: 12,
+                ..egui::Margin::symmetric(20, 18)
+            })
+            .show(ui, |ui| {
+                deck::faceplate(ui, &mut self.metal);
+                ui.set_width(ui.available_width());
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 131.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let tape = self
+                            .cassette
+                            .get_or_insert_with(|| deck::cassette_texture(ui.ctx()));
+                        deck::cassette_window(ui, tape.id(), reel_angle, recording);
+                        ui.add_space(18.0);
+                        let time = if synced {
+                            now.with_timezone(&zone).format("%H:%M:%S").to_string()
+                        } else {
+                            "—:—:—".into()
+                        };
+                        let height = ((ui.available_width() - 179.0) / 5.9).clamp(25.0, 46.0);
+                        let clock_width = height * 5.89;
+                        let print = egui::Color32::from_rgb(47, 44, 39);
+                        let left = ui.cursor().left();
+                        let mid = ui.max_rect().center().y;
+                        let painter = ui.painter();
+                        let caption = egui::FontId::monospace(11.0);
+                        painter.text(
+                            egui::pos2(left, mid - 53.0),
+                            egui::Align2::LEFT_CENTER,
+                            "BROADCAST TIMER",
+                            caption.clone(),
+                            print,
+                        );
+                        let right = left + clock_width;
+                        for (i, color) in [
+                            print,
+                            egui::Color32::from_rgb(189, 58, 17),
+                            egui::Color32::from_rgb(239, 111, 23),
+                        ]
+                        .into_iter()
+                        .enumerate()
                         {
-                            self.engine.clock.refresh();
+                            let x = right - 42.0 + i as f32 * 14.0;
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(x, mid - 56.0),
+                                    Vec2::new(13.0, 6.0),
+                                ),
+                                0,
+                                color,
+                            );
                         }
-                        if status.syncing {
-                            ui.spinner();
-                        }
-                    });
-                },
-            );
-            ui.add_space(10.0);
-            let sep_rect = ui.available_rect_before_wrap();
-            ui.painter().hline(
-                sep_rect.x_range(),
-                sep_rect.top(),
-                Stroke::new(1.0_f32, studio.deck_border),
-            );
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                let led_color = if recording {
-                    studio.led_red
-                } else if !synced || endpoint.error.is_some() || !self.encoder_ready || needs_feed {
-                    studio.led_amber
-                } else {
-                    studio.amber
-                };
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                ui.painter().circle_filled(
-                    dot_rect.center(),
-                    7.0,
-                    led_color.gamma_multiply(0.28),
+                        let device = egui::Rect::from_min_size(
+                            egui::pos2(left, mid + 40.0),
+                            Vec2::new(clock_width, 24.0),
+                        );
+                        painter
+                            .with_clip_rect(device.intersect(ui.clip_rect()))
+                            .text(
+                                device.left_center(),
+                                egui::Align2::LEFT_CENTER,
+                                &endpoint.selected,
+                                egui::FontId::proportional(13.0),
+                                print,
+                            );
+                        ui.interact(device, ui.id().with("audio_device"), egui::Sense::hover())
+                            .on_hover_text(&endpoint.selected);
+                        deck::vfd_display(ui, &time, height);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let meter_label = if self.preview.is_some() && recording {
+                                "모의 레벨"
+                            } else if recording {
+                                "녹음 레벨"
+                            } else {
+                                "입력 레벨"
+                            };
+                            deck::led_vu_meter(ui, meter_label, displayed_peak);
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(19.0);
+                                match self.config.medium {
+                                    Some(medium) => deck::deck_badge(ui, medium.label(), true),
+                                    None => deck::deck_badge(ui, "직접 예약", false),
+                                }
+                                ui.add_space(10.0);
+                                if deck::deck_refresh_button(ui, !status.syncing)
+                                    .on_hover_text("시간 다시 동기화")
+                                    .clicked()
+                                {
+                                    self.engine.clock.refresh();
+                                }
+                                if status.syncing {
+                                    ui.spinner();
+                                }
+                            });
+                        });
+                    },
                 );
-                ui.painter().circle_filled(dot_rect.center(), 4.5, led_color);
-                ui.label(
-                    RichText::new(label)
-                        .strong()
-                        .size(18.0)
-                        .color(studio.deck_ink),
-                );
-                ui.add_space(10.0);
-                ui.label(RichText::new(&endpoint.selected).color(studio.deck_muted));
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add_space(20.0);
+                ui.horizontal_wrapped(|ui| {
+                    let led_color = if recording {
+                        studio.led_red
+                    } else if !synced
+                        || endpoint.error.is_some()
+                        || !self.encoder_ready
+                        || needs_feed
+                    {
+                        studio.led_amber
+                    } else {
+                        studio.amber
+                    };
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        6.0,
+                        led_color.gamma_multiply(0.28),
+                    );
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.0, led_color);
+                    ui.label(
+                        RichText::new(label)
+                            .strong()
+                            .size(16.0)
+                            .color(studio.deck_ink),
+                    );
+                });
+                if !synced {
+                    ui.colored_label(
+                        studio.led_amber,
+                        "표준시가 확인되면 예약 녹음이 시작될 수 있습니다.",
+                    );
+                }
+                if let Some(error) = &status.error {
+                    ui.colored_label(studio.led_amber, error);
+                }
+                if !self.encoder_ready {
+                    ui.colored_label(studio.led_amber, "FFmpeg MP3 인코더를 확인하세요.");
+                }
+                if let Some(error) = &endpoint.error {
+                    ui.colored_label(studio.led_amber, error);
+                }
             });
-            if !synced {
-                ui.colored_label(
-                    studio.led_amber,
-                    "표준시가 확인되면 예약 녹음이 시작될 수 있습니다.",
-                );
-            }
-            if let Some(error) = &status.error {
-                ui.colored_label(studio.led_amber, error);
-            }
-            if !self.encoder_ready {
-                ui.colored_label(studio.led_amber, "FFmpeg MP3 인코더를 확인하세요.");
-            }
-            if let Some(error) = &endpoint.error {
-                ui.colored_label(studio.led_amber, error);
-            }
-            ui.add_space(6.0);
-            let meter_label = if self.preview.is_some() && recording {
-                "모의 레벨"
-            } else if recording {
-                "녹음 레벨"
-            } else {
-                "입력 레벨"
-            };
-            deck::led_vu_meter(ui, meter_label, displayed_peak);
-        });
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.heading(if self.preview_day == 1 {
@@ -846,10 +978,12 @@ impl State {
                     let color = match state {
                         "녹음 중" => Studio::get(ui).danger,
                         "녹음 대기 중" => Studio::get(ui).accent,
+                        "방송 종료" => studio.muted,
+                        "녹음 누락" => studio.danger,
                         _ => Studio::get(ui).warning,
                     };
                     ui.allocate_ui_with_layout(
-                        Vec2::new(112.0, 25.0),
+                        Vec2::new(124.0, 30.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.label(
@@ -864,7 +998,7 @@ impl State {
                         },
                     );
                     ui.allocate_ui_with_layout(
-                        Vec2::new((ui.available_width() - 118.0).max(60.0), 25.0),
+                        Vec2::new((ui.available_width() - 118.0).max(60.0), 30.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.add(
@@ -875,12 +1009,7 @@ impl State {
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.colored_label(color, state);
-                        let (dot, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot.center(), 5.0, color.gamma_multiply(0.25));
-                        ui.painter().circle_filled(dot.center(), 3.2, color);
+                        status_badge(ui, state, color);
                     });
                 });
             }
@@ -923,16 +1052,49 @@ impl State {
                     Studio::get(ui).ink
                 };
                 if let Some(path) = &notice.file {
-                    let label = format!("{when}      {}     ·     편집  ›", notice.text);
-                    if ui
-                        .add_enabled(
-                            self.edit_job.is_none(),
-                            egui::Button::new(RichText::new(label).color(color))
-                                .min_size(Vec2::new(ui.available_width(), 28.0))
-                                .frame(false),
-                        )
-                        .on_hover_text(path.display().to_string())
-                        .clicked()
+                    let enabled = self.edit_job.is_none();
+                    let mut edit_clicked = false;
+                    let row = ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
+                        ui.add_sized(
+                            Vec2::new(124.0, 30.0),
+                            egui::Label::new(RichText::new(when).color(studio.muted))
+                                .halign(egui::Align::Min),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let badge = status_badge(ui, "편집", studio.accent);
+                            if enabled {
+                                edit_clicked = badge
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked();
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&notice.text).size(15.0).color(color),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                    let response = row
+                        .response
+                        .interact(if enabled {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        })
+                        .on_hover_text(path.display().to_string());
+                    if edit_clicked
+                        || enabled
+                            && response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
                     {
                         open = Some(path.clone());
                     }
@@ -1065,6 +1227,8 @@ impl State {
             ui.separator();
             ui.add_space(6.0);
             self.theme_settings(ui);
+            ui.add_space(4.0);
+            self.startup_settings(ui);
             ui.add_space(4.0);
             self.version_row(ui);
             if !self.active.is_empty() && self.preview.is_none() {
@@ -1374,6 +1538,39 @@ impl State {
         });
     }
 
+    fn startup_settings(&mut self, ui: &mut egui::Ui) {
+        setting_row(ui, "자동 실행", |ui| {
+            let label = "Windows 로그인 시 자동 실행";
+            if self.preview.is_some() {
+                ui.add_enabled(false, egui::Checkbox::new(&mut false, label))
+                    .on_disabled_hover_text("정식 실행 파일에서 설정할 수 있습니다.");
+                return;
+            }
+            let status = self
+                .startup
+                .get_or_insert_with(|| crate::startup::enabled().map_err(|e| e.to_string()));
+            let mut enabled = match status {
+                Ok(value) => *value,
+                Err(error) => {
+                    ui.colored_label(
+                        Studio::get(ui).warning,
+                        format!("자동 실행 확인 실패 · {error}"),
+                    );
+                    return;
+                }
+            };
+            if ui.checkbox(&mut enabled, label).changed() {
+                match crate::startup::set(enabled) {
+                    Ok(()) => self.startup = Some(Ok(enabled)),
+                    Err(err) => {
+                        self.startup = None;
+                        self.message = Some((format!("자동 실행 변경 실패 · {err}"), true));
+                    }
+                }
+            }
+        });
+    }
+
     fn theme_settings(&mut self, ui: &mut egui::Ui) {
         let mut dark = ui.visuals().dark_mode;
         setting_row(ui, "테마", |ui| {
@@ -1506,9 +1703,11 @@ impl State {
                             if ui
                                 .add_enabled(
                                     self.edit_job.is_none(),
-                                    egui::Button::new(RichText::new(label).color(Studio::get(ui).ink))
-                                        .min_size(Vec2::new(ui.available_width(), 30.0))
-                                        .frame(false),
+                                    egui::Button::new(
+                                        RichText::new(label).color(Studio::get(ui).ink),
+                                    )
+                                    .min_size(Vec2::new(ui.available_width(), 30.0))
+                                    .frame(false),
                                 )
                                 .on_hover_text(entry.path.display().to_string())
                                 .clicked()
@@ -1552,10 +1751,7 @@ impl State {
                         .hint_text("내보낼 파일 이름")
                         .desired_width(240.0),
                 );
-                if ui
-                    .add_enabled(valid, primary(ui, "MP3 내보내기"))
-                    .clicked()
-                {
+                if ui.add_enabled(valid, primary(ui, "MP3 내보내기")).clicked() {
                     export = true;
                 }
             });
@@ -1675,9 +1871,9 @@ impl State {
             let completed = match job.try_recv() {
                 Ok(status) => Some(status),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(UpdateStatus::Failed("업데이트 확인이 중단되었습니다.".into()))
-                }
+                Err(mpsc::TryRecvError::Disconnected) => Some(UpdateStatus::Failed(
+                    "업데이트 확인이 중단되었습니다.".into(),
+                )),
             };
             if let Some(status) = completed {
                 self.update_job = None;
@@ -1750,7 +1946,11 @@ impl State {
 fn scan_archive(root: &Path, zone: Tz) -> Vec<ArchiveEntry> {
     let mut entries = Vec::new();
     collect_archive(root, zone, 0, &mut entries);
-    entries.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
+    entries.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| b.name.cmp(&a.name))
+    });
     entries
 }
 
@@ -1809,11 +2009,12 @@ fn default_export_name(path: &Path) -> String {
 
 fn sanitize_filename(input: &str) -> String {
     let trimmed = input.trim();
-    let without_ext = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".mp3") {
-        &trimmed[..trimmed.len() - 4]
-    } else {
-        trimmed
-    };
+    let without_ext =
+        if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".mp3") {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
     without_ext
         .chars()
         .map(|c| {
@@ -1877,11 +2078,24 @@ fn primary<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {
     egui::Button::new(RichText::new(label).strong().color(t.on_solid)).fill(t.primary)
 }
 
+fn status_badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(color.linear_multiply(0.09))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(13.0).color(color));
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, color);
+        })
+        .response
+}
+
 fn configure(ctx: &egui::Context) {
     Studio::apply(ctx, false);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(9.0, 8.0);
-        style.spacing.button_padding = Vec2::new(9.0, 4.0);
+        style.spacing.button_padding = Vec2::new(13.0, 6.0);
         style
             .text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
@@ -1890,7 +2104,7 @@ fn configure(ctx: &egui::Context) {
             .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
         style
             .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(18.0));
     });
     let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let font = Path::new(&windows).join("Fonts").join("malgun.ttf");
@@ -1955,7 +2169,8 @@ mod tests {
         let frame = render(state, ctx, vec![]);
         let pos = frame
             .iter()
-            .find(|(text, _)| text.contains(label))
+            .rfind(|(text, _)| text == label)
+            .or_else(|| frame.iter().find(|(text, _)| text.contains(label)))
             .unwrap_or_else(|| panic!("missing {label} in {frame:?}"))
             .1;
         for pressed in [true, false] {
@@ -2067,10 +2282,14 @@ mod tests {
             form.iter()
                 .any(|(text, _)| text.contains(&format!("v{}", updater::CURRENT_VERSION)))
         );
-        assert!(!form.iter().any(|(text, _)| text.contains("오늘의 녹음 예약")));
+        assert!(
+            !form
+                .iter()
+                .any(|(text, _)| text.contains("오늘의 녹음 예약"))
+        );
         state.settings_open = false;
         render_at(&mut state, &ctx, Some(2.0), vec![]);
-        click(&mut state, &ctx, "완료방송");
+        click(&mut state, &ctx, "편집");
         assert!(state.editor_open);
         for _ in 0..100 {
             state.poll();
@@ -2083,9 +2302,27 @@ mod tests {
             state.editor.as_ref().map(|editor| &editor.path),
             Some(&archive)
         );
-        let edited = render(&mut state, &ctx, vec![]);
+        render(&mut state, &ctx, vec![]);
+        let halfway = render_at(&mut state, &ctx, Some(2.22), vec![]);
+        let edited = render_at(&mut state, &ctx, Some(3.0), vec![]);
+        let heading = |frame: &[(String, egui::Pos2)]| {
+            frame
+                .iter()
+                .find(|(text, _)| text == "녹음 파일 편집")
+                .unwrap()
+                .1
+        };
+        assert!((heading(&halfway).x - heading(&edited).x).abs() < 1.0);
+        assert!(heading(&halfway).y > heading(&edited).y);
         assert!(edited.iter().any(|(text, _)| text.contains("MP3 내보내기")));
         assert!(!edited.iter().any(|(text, _)| text.contains("WAV 저장")));
+        assert!(
+            !edited
+                .iter()
+                .any(|(text, _)| text.contains("오늘의 녹음 예약"))
+        );
+        click(&mut state, &ctx, "닫기");
+        assert!(!state.editor_open);
         Ok(())
     }
 
@@ -2148,7 +2385,8 @@ mod tests {
         click(&mut state, &ctx, "지난 녹음");
         assert!(state.editor_open);
         assert!(state.archive_open);
-        let browser = render(&mut state, &ctx, vec![]);
+        render(&mut state, &ctx, vec![]);
+        let browser = render_at(&mut state, &ctx, Some(3.0), vec![]);
         assert!(
             browser
                 .iter()

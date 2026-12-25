@@ -1,10 +1,12 @@
 [package]
 name = "timerecoder"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Windows scheduled audio recorder and trimmer"
 
 [dependencies]
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
@@ -20,5 +22,7 @@ tempfile = "3"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 ureq = "3"
 wasapi = "0.28"
-windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Performance", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
 cpal = "0.15.3"
+windows-registry = "0.6"
+tray-icon = { version = "0.21", default-features = false }

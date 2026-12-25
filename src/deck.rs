@@ -20,7 +20,7 @@ pub fn jcard(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
             color: Color32::from_rgba_unmultiplied(92, 74, 52, 26),
         }
     };
-    let resp = Frame::new()
+    Frame::new()
         .fill(t.panel)
         .stroke(Stroke::new(1.0_f32, t.border))
         .corner_radius(9)
@@ -35,14 +35,6 @@ pub fn jcard(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
-    let r = resp.response.rect;
-    let painter = ui.painter();
-    let y = r.top() + 6.0;
-    painter.hline(
-        (r.left() + 10.0)..=(r.right() - 10.0),
-        y,
-        Stroke::new(1.0_f32, t.jcard_rule),
-    );
 }
 
 /// Recessed dark vintage cassette deck chassis frame with subtle metallic bevel and grounded shadow.
@@ -70,8 +62,13 @@ pub fn deck_badge(ui: &mut egui::Ui, text: &str, active: bool) {
     let size = Vec2::new((galley.size().x + 16.0).max(34.0), 22.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter();
+    painter.rect_filled(
+        rect.expand(3.0).translate(Vec2::Y),
+        5,
+        Color32::from_white_alpha(190),
+    );
+    painter.rect_filled(rect.expand(3.0), 5, Color32::from_rgb(52, 47, 40));
     if active {
-        painter.rect_filled(rect.expand(2.0), 6.0, t.amber.gamma_multiply(0.22));
         painter.rect_filled(rect, 4.5, t.amber);
         painter.text(
             rect.center(),
@@ -118,188 +115,102 @@ pub fn inline_badge(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-/// Vector-drawn vintage cassette tape window with asymmetrical spools and exact tangent tape ribbons.
-pub fn cassette_window(ui: &mut egui::Ui, angle: f32, recording: bool) {
-    let t = Studio::get(ui);
-    let size = Vec2::new(244.0, 114.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-
-    // Outer recessed smoked-glass bezel
-    painter.rect(
-        rect,
-        9.0,
-        t.deck_panel,
-        Stroke::new(1.5_f32, t.deck_border),
+pub fn faceplate(ui: &egui::Ui, metal: &mut Option<egui::TextureHandle>) {
+    let texture = metal.get_or_insert_with(|| {
+        let pixels = image::load_from_memory(include_bytes!("../assets/faceplate.png"))
+            .expect("bundled faceplate PNG")
+            .into_rgba8();
+        let size = [pixels.width() as usize, pixels.height() as usize];
+        ui.ctx().load_texture(
+            "faceplate",
+            egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+            egui::TextureOptions::LINEAR,
+        )
+    });
+    let p = ui.painter();
+    let origin = ui.cursor().min;
+    let plate = Rect::from_min_size(origin, Vec2::new(ui.available_width(), 131.0))
+        .expand2(Vec2::new(13.0, 11.0));
+    p.rect_filled(
+        plate.translate(Vec2::new(0.0, 3.0)),
+        8,
+        Color32::from_rgb(94, 87, 76),
+    );
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    p.add(egui::epaint::RectShape::filled(plate, 7, Color32::WHITE).with_texture(texture.id(), uv));
+    p.rect_stroke(
+        plate,
+        7,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(180)),
         egui::StrokeKind::Inside,
     );
-
-    // Warm cream interior tape bay with soft depth shading
-    let inner = rect.shrink(4.5);
-    let bay_bg = Color32::from_rgb(233, 224, 206);
-    let bay_top_shade = Color32::from_rgb(184, 173, 154);
-    let bay_side_shade = Color32::from_rgb(206, 196, 178);
-    painter.rect_filled(inner, 6.0, bay_bg);
-    painter.rect_filled(
-        Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 9.0)),
-        6.0,
-        bay_top_shade.gamma_multiply(0.55),
-    );
-    painter.rect_filled(
-        Rect::from_min_max(pos2(inner.left(), inner.bottom() - 8.0), inner.right_bottom()),
-        6.0,
-        bay_side_shade.gamma_multiply(0.45),
-    );
-
-    let left_center = pos2(inner.left() + inner.width() * 0.265, inner.center().y - 1.0);
-    let right_center = pos2(inner.left() + inner.width() * 0.735, inner.center().y - 1.0);
-    let left_tape_r = 42.0_f32;
-    let right_tape_r = 32.0_f32;
-
-    // Exact mathematical tangents from each spool to the bottom-corner tape guides
-    let tape_dark = Color32::from_rgb(54, 34, 21);
-    let left_exit = pos2(inner.left() + 8.0, inner.bottom());
-    let right_exit = pos2(inner.right() - 8.0, inner.bottom());
-    let left_tangent = outer_tangent(left_center, left_tape_r - 0.8, left_exit, true);
-    let right_tangent = outer_tangent(right_center, right_tape_r - 0.8, right_exit, false);
-    painter.line_segment([left_tangent, left_exit], Stroke::new(2.0_f32, tape_dark));
-    painter.line_segment([right_tangent, right_exit], Stroke::new(2.0_f32, tape_dark));
-
-    draw_reel(&painter, left_center, left_tape_r, angle);
-    draw_reel(&painter, right_center, right_tape_r, angle * 1.25);
-
-    // Subtle classic cassette shell bottom contour bridge (no text)
-    let bridge_top = inner.bottom() - 14.0;
-    let bridge_w_top = 68.0_f32;
-    let bridge_w_bot = 86.0_f32;
-    let mid_x = inner.center().x;
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(mid_x - bridge_w_top * 0.5, bridge_top),
-            pos2(mid_x + bridge_w_top * 0.5, bridge_top),
-            pos2(mid_x + bridge_w_bot * 0.5, inner.bottom()),
-            pos2(mid_x - bridge_w_bot * 0.5, inner.bottom()),
-        ],
-        Color32::from_rgb(218, 209, 192),
-        Stroke::new(1.0_f32, Color32::from_rgb(186, 176, 158)),
-    ));
-
-    // Center tape-scale ticks cleanly spaced between the two spools
-    let mid_y = inner.center().y - 2.0;
-    for dx in [-6.0_f32, 0.0, 6.0] {
-        let half = if dx == 0.0 { 7.0 } else { 3.5 };
-        painter.vline(
-            mid_x + dx,
-            (mid_y - half)..=(mid_y + half),
-            Stroke::new(1.0_f32, Color32::from_rgb(142, 132, 118)),
-        );
-    }
-
-    // Subtle glass sheen across top
-    painter.hline(
-        (inner.left() + 10.0)..=(inner.right() - 10.0),
-        inner.top() + 2.0,
-        Stroke::new(1.0_f32, Color32::from_white_alpha(105)),
-    );
-
-    // Subtle dark inner border around the acrylic window
-    painter.rect_stroke(
-        inner,
-        6.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(40, 35, 30, 55)),
-        egui::StrokeKind::Inside,
-    );
-
-    // Subtle glowing red REC bar inside the bottom bridge when recording
-    if recording {
-        let pill = Rect::from_center_size(pos2(mid_x, inner.bottom() - 7.0), Vec2::new(34.0, 4.0));
-        painter.rect_filled(pill, 2.0, t.led_red);
-    }
-}
-
-fn outer_tangent(center: Pos2, radius: f32, target: Pos2, left_side: bool) -> Pos2 {
-    let delta = target - center;
-    let dist = delta.length().max(radius + 0.01);
-    let base = delta.y.atan2(delta.x);
-    let offset = (radius / dist).clamp(-1.0, 1.0).acos();
-    let a1 = base + offset;
-    let a2 = base - offset;
-    let p1 = center + Vec2::new(a1.cos() * radius, a1.sin() * radius);
-    let p2 = center + Vec2::new(a2.cos() * radius, a2.sin() * radius);
-    if left_side {
-        if p1.x <= p2.x { p1 } else { p2 }
-    } else if p1.x >= p2.x {
-        p1
-    } else {
-        p2
-    }
-}
-
-fn draw_reel(painter: &egui::Painter, center: Pos2, tape_radius: f32, angle: f32) {
-    let tape_outer = Color32::from_rgb(76, 48, 30);
-    let tape_mid = Color32::from_rgb(102, 66, 40);
-    let tape_sheen = Color32::from_rgb(128, 86, 54);
-    let tape_ring = Color32::from_rgb(58, 36, 22);
-    let hub_outer = Color32::from_rgb(242, 237, 226);
-    let hub_border = Color32::from_rgb(168, 158, 144);
-    let hub_inner = Color32::from_rgb(34, 37, 44);
-
-    // Soft drop shadow behind tape spool
-    painter.circle_filled(
-        center + Vec2::new(0.0, 1.5),
-        tape_radius + 0.8,
-        Color32::from_rgba_unmultiplied(40, 30, 20, 36),
-    );
-
-    // Layered magnetic tape pack (rings adapt to smaller or larger spool radius)
-    painter.circle_filled(center, tape_radius, tape_outer);
-    painter.circle_stroke(center, tape_radius - 1.2, Stroke::new(1.4_f32, tape_ring));
-    let hub_r = 18.5_f32;
-    for (step, color) in [
-        (5.5_f32, tape_mid),
-        (10.5, tape_ring),
-        (15.5, tape_sheen),
-        (20.0, tape_ring),
+    let steel = Color32::from_rgb(62, 58, 52);
+    for corner in [
+        plate.left_top(),
+        plate.left_bottom(),
+        plate.right_top(),
+        plate.right_bottom(),
     ] {
-        let r = tape_radius - step;
-        if r > hub_r + 1.5 {
-            painter.circle_stroke(center, r, Stroke::new(1.1_f32, color));
-        }
+        let delta = plate.center() - corner;
+        let c = corner + Vec2::new(delta.x.signum(), delta.y.signum()) * 7.0;
+        p.circle_filled(c + Vec2::Y, 3.3, Color32::from_white_alpha(190));
+        p.circle_filled(c, 3.2, steel);
+        p.circle_filled(c, 2.5, Color32::from_rgb(169, 161, 146));
+        let slash = Vec2::new(1.7, -1.7);
+        p.line_segment([c - slash, c + slash], Stroke::new(1.1_f32, steel));
     }
+}
 
-    // White spoked hub
-    painter.circle_filled(center, hub_r, hub_outer);
-    painter.circle_stroke(center, hub_r, Stroke::new(1.1_f32, hub_border));
-    painter.circle_stroke(
-        center,
-        hub_r - 3.2,
-        Stroke::new(0.8_f32, Color32::from_rgb(206, 198, 186)),
+pub fn cassette_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let pixels = image::load_from_memory(include_bytes!("../assets/cassette.png"))
+        .expect("bundled cassette PNG")
+        .into_rgba8();
+    let size = [pixels.width() as usize, pixels.height() as usize];
+    ctx.load_texture(
+        "cassette",
+        egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+pub fn cassette_window(ui: &mut egui::Ui, texture: egui::TextureId, angle: f32, recording: bool) {
+    let size = Vec2::new(204.0, 131.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect.expand(8.0).translate(Vec2::Y),
+        7,
+        Color32::from_white_alpha(210),
     );
-
-    // Dark spindle hole
-    let hole_r = 8.8_f32;
-    painter.circle_filled(center, hole_r, hub_inner);
-
-    // 6 rotating sprocket teeth + 3 cutaway hub windows
-    for i in 0..6 {
-        let a = angle + i as f32 * std::f32::consts::TAU / 6.0;
-        let dir = Vec2::new(a.cos(), a.sin());
-        painter.line_segment(
-            [center + dir * (hole_r - 2.8), center + dir * (hole_r + 1.4)],
-            Stroke::new(2.2_f32, hub_outer),
-        );
-        if i % 2 == 0 {
-            let perp = Vec2::new(-dir.y, dir.x);
-            let p1 = center + dir * (hole_r + 3.0) - perp * 2.2;
-            let p2 = center + dir * (hub_r - 2.6) - perp * 2.9;
-            let p3 = center + dir * (hub_r - 2.6) + perp * 2.9;
-            let p4 = center + dir * (hole_r + 3.0) + perp * 2.2;
-            painter.add(egui::Shape::convex_polygon(
-                vec![p1, p2, p3, p4],
-                Color32::from_rgb(112, 105, 96),
-                Stroke::NONE,
-            ));
+    painter.rect_filled(rect.expand(8.0), 7, Color32::from_rgb(46, 43, 39));
+    painter.rect_filled(rect.expand(6.0), 6, Color32::from_rgb(12, 12, 12));
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    painter.image(texture, rect, uv, Color32::WHITE);
+    if !recording {
+        return;
+    }
+    // Rotate the two circular inserts independently of the printed shell.
+    for x in [453.0, 1057.0] {
+        let center = pos2(x / 1512.0, 434.0 / 968.0);
+        let mut mesh = egui::Mesh::with_texture(texture);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: rect.lerp_inside(center.to_vec2()),
+            uv: center,
+            color: Color32::WHITE,
+        });
+        for i in 0..=48 {
+            let theta = std::f32::consts::TAU * i as f32 / 48.0;
+            let offset = |a: f32| Vec2::angled(a) * Vec2::new(99.0 / 1512.0, 99.0 / 968.0);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rect.lerp_inside(center.to_vec2() + offset(theta + angle)),
+                uv: center + offset(theta),
+                color: Color32::WHITE,
+            });
+            if i > 0 {
+                mesh.add_triangle(0, i, i + 1);
+            }
         }
+        painter.add(mesh);
     }
 }
 
@@ -336,6 +247,19 @@ pub fn vfd_display(ui: &mut egui::Ui, text: &str, digit_height: f32) {
         egui::StrokeKind::Inside,
     );
 
+    let bezel = rect.expand(4.0_f32);
+    painter.rect_stroke(
+        bezel.translate(Vec2::Y),
+        8,
+        Stroke::new(2.0_f32, Color32::from_white_alpha(195)),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect,
+        5,
+        Stroke::new(4.0_f32, Color32::from_rgb(45, 43, 40)),
+        egui::StrokeKind::Outside,
+    );
     let mut x = rect.left() + pad_x;
     let top = rect.top() + pad_y;
     let thickness = (digit_height * 0.115).max(2.0);
@@ -472,6 +396,18 @@ pub fn deck_refresh_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     } else {
         t.deck_border
     };
+    painter.circle_filled(
+        center + Vec2::Y * 2.0,
+        radius + 4.0,
+        Color32::from_black_alpha(110),
+    );
+    painter.circle_filled(center, radius + 4.0, Color32::from_rgb(54, 50, 45));
+    painter.circle_filled(center, radius + 3.0, Color32::from_rgb(246, 239, 222));
+    painter.circle_filled(
+        center + Vec2::Y,
+        radius + 2.0,
+        Color32::from_rgb(139, 131, 117),
+    );
     painter.circle_filled(center, radius, fill);
     painter.circle_stroke(center, radius, Stroke::new(1.3_f32, edge));
 
@@ -512,94 +448,86 @@ pub fn deck_refresh_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     response
 }
 
-/// Retro segmented green -> amber -> red LED VU meter with crisp dB scale.
-pub fn led_vu_meter(ui: &mut egui::Ui, label: &str, peak: f32) {
+/// Stereo peak meter in the right-hand glass window.
+pub fn led_vu_meter(ui: &mut egui::Ui, label: &str, peaks: [f32; 2]) {
     let t = Studio::get(ui);
-    let db = 20.0 * peak.log10();
-    let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let total_w = ui.available_width();
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 30.0), egui::Sense::hover());
-    let painter = ui.painter();
-
-    let label_w = 64.0_f32;
-    let readout_w = 66.0_f32;
-    let bar_left = full_rect.left() + label_w;
-    let bar_right = (full_rect.right() - readout_w).max(bar_left + 120.0);
-    let bar_rect = Rect::from_min_max(
-        pos2(bar_left, full_rect.top() + 1.0),
-        pos2(bar_right, full_rect.top() + 15.0),
-    );
-
-    painter.text(
-        pos2(full_rect.left(), bar_rect.center().y),
-        Align2::LEFT_CENTER,
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(72.0, 119.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect.translate(Vec2::Y), 6, Color32::WHITE);
+    p.rect_filled(rect, 6, Color32::from_rgb(48, 45, 41));
+    p.rect_filled(rect.shrink(3.0), 4, t.deck_panel);
+    p.text(
+        rect.center_top() + Vec2::Y * 11.0,
+        Align2::CENTER_CENTER,
         label,
-        FontId::proportional(13.0),
-        t.deck_muted,
+        FontId::proportional(10.5),
+        t.deck_ink,
     );
-
-    let segments = 50_usize;
-    let active = (normalized * segments as f32).round() as usize;
-    let step = bar_rect.width() / segments as f32;
-
-    for idx in 0..segments {
-        let ratio = idx as f32 / segments as f32;
-        let lit_color = if ratio < 0.68 {
-            t.led_green
-        } else if ratio < 0.88 {
-            t.led_amber
-        } else {
-            t.led_red
-        };
-        let pos = pos2(bar_rect.left() + idx as f32 * step, bar_rect.top());
-        let seg_w = (step - 2.2).max(2.0);
-        let seg_rect = Rect::from_min_size(pos, Vec2::new(seg_w, bar_rect.height()));
-        if idx < active {
-            painter.rect_filled(seg_rect.expand(0.6), 2.0, lit_color.gamma_multiply(0.24));
-            painter.rect_filled(seg_rect, 1.8, lit_color);
-        } else {
-            painter.rect_filled(seg_rect, 1.8, lit_color.gamma_multiply(0.20));
-        }
-    }
-
-    for (db_mark, mark_label) in [
-        (-60.0_f32, "-60"),
-        (-40.0, "-40"),
-        (-20.0, "-20"),
-        (-12.0, "-12"),
-        (-6.0, "-6"),
-        (0.0, "0"),
-    ] {
-        let frac = (db_mark + 60.0) / 60.0;
-        let x = bar_rect.left() + bar_rect.width() * frac;
-        let align = if db_mark <= -60.0 {
-            Align2::LEFT_TOP
-        } else if db_mark >= 0.0 {
-            Align2::RIGHT_TOP
-        } else {
-            Align2::CENTER_TOP
-        };
-        painter.text(
-            pos2(x, bar_rect.bottom() + 2.5),
-            align,
-            mark_label,
-            FontId::monospace(10.0),
+    let top = rect.top() + 23.0;
+    let bottom = rect.bottom() - 21.0;
+    let step = (bottom - top) / 30.0;
+    for mark in [0, 6, 12, 20, 40, 60] {
+        let y = top + mark as f32 * step / 2.0;
+        p.text(
+            pos2(rect.right() - 7.0, y),
+            Align2::RIGHT_CENTER,
+            if mark == 0 {
+                "0".to_owned()
+            } else {
+                format!("-{mark}")
+            },
+            FontId::monospace(9.0),
             t.deck_muted,
         );
     }
-
-    let readout = if peak > 0.001 && db.is_finite() {
-        format!("{db:.1} dBFS")
-    } else {
-        "—∞ dBFS".to_owned()
-    };
-    painter.text(
-        pos2(full_rect.right(), bar_rect.center().y),
+    for (i, peak) in peaks.into_iter().enumerate() {
+        let x = rect.left() + 15.0 + i as f32 * 17.0;
+        let active = ((peak.log10() * 20.0 + 60.0) / 2.0).ceil().clamp(0.0, 30.0) as usize;
+        for n in 0..30 {
+            let color = match n {
+                0..=23 => t.led_green,
+                24..=26 => t.led_amber,
+                _ => t.led_red,
+            };
+            let y = bottom - (n as f32 + 0.5) * step;
+            let segment = Rect::from_center_size(pos2(x, y), Vec2::new(13.0, step - 0.85));
+            p.rect_filled(
+                segment,
+                0.6,
+                if n < active {
+                    color
+                } else {
+                    color.gamma_multiply(0.24)
+                },
+            );
+        }
+        p.text(
+            pos2(x, bottom + 9.0),
+            Align2::CENTER_CENTER,
+            ["L", "R"][i],
+            FontId::monospace(11.0),
+            t.deck_ink,
+        );
+    }
+    p.text(
+        pos2(rect.right() - 7.0, bottom + 9.0),
         Align2::RIGHT_CENTER,
-        readout,
-        FontId::monospace(12.0),
+        "dB",
+        FontId::monospace(9.0),
         t.deck_muted,
     );
+    let reading = |peak: f32| {
+        if peak > 0.001 {
+            format!("{:.1}", 20.0 * peak.log10())
+        } else {
+            "−∞".to_owned()
+        }
+    };
+    response.on_hover_text(format!(
+        "L  {} dBFS    R  {} dBFS",
+        reading(peaks[0]),
+        reading(peaks[1])
+    ));
 }
 
 #[cfg(test)]
@@ -616,15 +544,8 @@ mod tests {
     }
 
     #[test]
-    fn outer_tangent_is_exact_and_perpendicular_to_radius() {
-        let center = pos2(60.0, 50.0);
-        let radius = 40.0_f32;
-        let exit = pos2(8.0, 105.0);
-        let t = outer_tangent(center, radius, exit, true);
-        let rad = t - center;
-        let seg = exit - t;
-        assert!((rad.length() - radius).abs() < 1e-3);
-        assert!(rad.dot(seg).abs() < 1e-2);
-        assert!(t.x < center.x);
+    fn cassette_asset_loads() {
+        let texture = cassette_texture(&egui::Context::default());
+        assert_eq!(texture.size(), [756, 484]);
     }
 }

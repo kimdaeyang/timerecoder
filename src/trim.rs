@@ -156,45 +156,97 @@ fn mp3_waveform(path: &Path) -> Result<Waveform> {
     })
 }
 
+#[cfg(test)]
 pub fn export(source: &Path, target: &Path, first: u32, last: u32) -> Result<()> {
+    export_segments(source, target, &[(first, last)])
+}
+
+pub fn export_segments(source: &Path, target: &Path, segments: &[(u32, u32)]) -> Result<()> {
     ensure!(
         !target.try_exists()?,
         "같은 이름의 파일이 있습니다. 다른 이름으로 저장하세요."
     );
     let parent = target.parent().context("내보낼 폴더를 찾을 수 없습니다.")?;
-    ensure!(first < last, "남길 구간을 확인하세요.");
+    let ranges = normalize_segments(segments);
+    ensure!(!ranges.is_empty(), "남길 구간을 확인하세요.");
     if is_mp3(source) {
         let mut command = ffmpeg();
         let seconds = |frames: u32| (f64::from(frames) / f64::from(PREVIEW_RATE)).to_string();
+        if ranges.len() == 1 {
+            let (first, last) = ranges[0];
+            command
+                .arg("-ss")
+                .arg(seconds(first))
+                .arg("-i")
+                .arg(source)
+                .arg("-t")
+                .arg(seconds(last - first));
+            return transcode(command, target);
+        }
+        let mut filter = String::new();
+        let mut labels = String::new();
+        for (i, &(first, last)) in ranges.iter().enumerate() {
+            filter.push_str(&format!(
+                "[0:a]atrim=start={}:end={},asetpts=PTS-STARTPTS[a{i}];",
+                seconds(first),
+                seconds(last),
+            ));
+            labels.push_str(&format!("[a{i}]"));
+        }
+        filter.push_str(&format!("{labels}concat=n={}:v=0:a=1[out]", ranges.len()));
         command
-            .arg("-ss")
-            .arg(seconds(first))
             .arg("-i")
             .arg(source)
-            .arg("-t")
-            .arg(seconds(last - first));
+            .args(["-filter_complex", &filter, "-map", "[out]"]);
         return transcode(command, target);
     }
     let mut wav = tempfile::Builder::new()
         .suffix(".wav")
         .tempfile_in(parent)?;
-    extract_wav(source, wav.as_file_mut(), first, last)?;
+    extract_wav_segments(source, wav.as_file_mut(), &ranges)?;
 
     let mut command = ffmpeg();
     command.arg("-i").arg(wav.path());
     transcode(command, target)
 }
 
-fn extract_wav(source: &Path, output: &mut File, first: u32, last: u32) -> Result<()> {
+fn normalize_segments(segments: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut valid: Vec<(u32, u32)> = segments
+        .iter()
+        .copied()
+        .filter(|&(first, last)| first < last)
+        .collect();
+    valid.sort_by_key(|&(first, last)| (first, last));
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(valid.len());
+    for (first, last) in valid {
+        if let Some(prev) = merged.last_mut()
+            && first <= prev.1
+        {
+            prev.1 = prev.1.max(last);
+        } else {
+            merged.push((first, last));
+        }
+    }
+    merged
+}
+
+fn extract_wav_segments(
+    source: &Path,
+    output: &mut File,
+    segments: &[(u32, u32)],
+) -> Result<()> {
     let mut reader = WavReader::open(source).context("원본 WAV를 열 수 없습니다.")?;
     let spec = reader.spec();
-    ensure!(last <= reader.duration(), "남길 구간을 확인하세요.");
-    reader.seek(first)?;
+    let duration = reader.duration();
     let mut writer = WavWriter::new(BufWriter::new(output), spec)?;
-    let count = (last - first) as usize * usize::from(spec.channels);
-    match spec.sample_format {
-        SampleFormat::Int => copy(reader.samples::<i32>(), &mut writer, count)?,
-        SampleFormat::Float => copy(reader.samples::<f32>(), &mut writer, count)?,
+    for &(first, last) in segments {
+        ensure!(first < last && last <= duration, "남길 구간을 확인하세요.");
+        reader.seek(first)?;
+        let count = (last - first) as usize * usize::from(spec.channels);
+        match spec.sample_format {
+            SampleFormat::Int => copy(reader.samples::<i32>(), &mut writer, count)?,
+            SampleFormat::Float => copy(reader.samples::<f32>(), &mut writer, count)?,
+        }
     }
     writer.finalize()?;
     Ok(())
@@ -419,7 +471,7 @@ mod tests {
         let original = std::fs::read(&source).unwrap();
         assert_eq!(waveform(&source).unwrap().frames, 5);
         let mut trimmed = File::create(&target).unwrap();
-        extract_wav(&source, &mut trimmed, 1, 4).unwrap();
+        extract_wav_segments(&source, &mut trimmed, &[(1, 4)]).unwrap();
         drop(trimmed);
         let mut output = WavReader::open(&target).unwrap();
         assert_eq!(output.duration(), 3);
@@ -432,6 +484,24 @@ mod tests {
         );
         assert_eq!(std::fs::read(&source).unwrap(), original);
         assert!(export(&source, &target, 0, 1).is_err());
+
+        // Multi-clip concatenation: frames [0..1] + [3..5]
+        let multi = folder.path().join("multi.wav");
+        let mut out = File::create(&multi).unwrap();
+        extract_wav_segments(&source, &mut out, &[(0, 1), (3, 5)]).unwrap();
+        drop(out);
+        let mut multi_reader = WavReader::open(&multi).unwrap();
+        assert_eq!(
+            multi_reader
+                .samples::<i16>()
+                .collect::<hound::Result<Vec<_>>>()
+                .unwrap(),
+            [0, 1, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            normalize_segments(&[(30, 40), (10, 20), (20, 30)]),
+            vec![(10, 40)]
+        );
     }
 
     #[test]

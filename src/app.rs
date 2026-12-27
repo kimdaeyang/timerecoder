@@ -1741,8 +1741,8 @@ impl State {
             ui.add_space(10.0);
             let mut export = false;
             ui.horizontal_wrapped(|ui| {
-                let (start, end) = editor.selection();
-                let valid = self.edit_job.is_none() && end > start;
+                let segments = editor.export_segments();
+                let valid = self.edit_job.is_none() && !segments.is_empty();
                 ui.label("파일 이름");
                 ui.add_enabled(
                     self.edit_job.is_none(),
@@ -1750,7 +1750,12 @@ impl State {
                         .hint_text("내보낼 파일 이름")
                         .desired_width(240.0),
                 );
-                if ui.add_enabled(valid, primary(ui, "MP3 내보내기")).clicked() {
+                let button_label = match editor.selected_clip_count() {
+                    0 => "MP3 내보내기".to_owned(),
+                    1 => "선택 클립 MP3 내보내기".to_owned(),
+                    n => format!("선택 클립 {n}개 MP3 내보내기"),
+                };
+                if ui.add_enabled(valid, primary(ui, &button_label)).clicked() {
                     export = true;
                 }
             });
@@ -1774,9 +1779,9 @@ impl State {
                 if let Some(target) = dialog.save_file() {
                     let target = ensure_mp3_extension(target);
                     let source = editor.path.clone();
-                    let (first, last) = editor.selection();
+                    let segments = editor.export_segments();
                     self.edit_job = Some(job(move || {
-                        trim::export(&source, &target, first, last)?;
+                        trim::export_segments(&source, &target, &segments)?;
                         Ok(EditResult::Exported(target))
                     }));
                     self.message = None;

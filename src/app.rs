@@ -70,6 +70,7 @@ struct State {
     metal: Option<egui::TextureHandle>,
     initial_fit: bool,
     home_needed_height: f32,
+    editor_needed_height: f32,
     settings_needed_height: f32,
 }
 
@@ -320,6 +321,7 @@ impl State {
             metal: None,
             initial_fit: true,
             home_needed_height: 0.0,
+            editor_needed_height: 0.0,
             settings_needed_height: 0.0,
         })
     }
@@ -547,29 +549,27 @@ impl State {
                             .fill(studio.canvas)
                             .inner_margin(egui::Margin::symmetric(20, 18))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.heading("녹음 파일 편집");
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button("닫기").clicked() {
-                                                self.close_editor();
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.add_space(10.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("editor_page")
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        if !self.editor_open {
-                                            ui.disable();
-                                        }
-                                        self.feedback(ui);
-                                        self.trimming(ui);
+                                let content = ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.heading("녹음 파일 편집");
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.button("닫기").clicked() {
+                                                    self.close_editor();
+                                                }
+                                            },
+                                        );
                                     });
+                                    ui.add_space(10.0);
+                                    if !self.editor_open {
+                                        ui.disable();
+                                    }
+                                    self.feedback(ui);
+                                    self.trimming(ui);
+                                });
+                                self.editor_needed_height = content.response.rect.height();
                             });
                     });
                     if slide > -0.999 {
@@ -611,14 +611,15 @@ impl State {
         // Auto-fit window height to content (only when slide transition is settled, never mid-slide).
         let target_content = if self.settings_open && slide >= 0.999 {
             Some(self.settings_needed_height)
-        } else if !self.settings_open && slide.abs() <= 0.001 {
+        } else if self.editor_open && slide <= -0.999 {
+            Some(self.editor_needed_height)
+        } else if !self.settings_open && !self.editor_open && slide.abs() <= 0.001 {
             Some(self.home_needed_height)
         } else {
             None
         };
         if let Some(content_h) = target_content
             && content_h > 0.0
-            && !self.editor_open
         {
             let current = ctx.content_rect().size();
             let max_h = ctx

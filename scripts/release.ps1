@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Publish,
     [string]$FfmpegPath = "",
     [string]$Notes = ""
@@ -14,9 +14,14 @@ try {
         throw "Cargo.toml에서 version을 찾지 못했습니다."
     }
     $version = $Matches[1]
+    if ($cargoToml -match '(?s)\[\[bin\]\].*?name\s*=\s*"([^"]+)"') {
+        $binName = $Matches[1]
+    } else {
+        $binName = "녹음톡"
+    }
     $tag = "v$version"
     $target = "x86_64-pc-windows-msvc"
-    $exeName = "녹음톡.exe"
+    $exeName = "$binName.exe"
 
     Write-Host "빌드 중: $exeName ($tag)..."
     cargo build --release --locked --target $target

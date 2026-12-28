@@ -149,6 +149,12 @@ impl Snapshot {
             Some(_) => &[],
         }
     }
+
+    #[cfg(test)]
+    pub fn set_for_test(&mut self, medium: Medium, schedules: Vec<Schedule>) {
+        self.medium = Some(medium);
+        self.schedules = schedules;
+    }
 }
 
 pub struct Sync {

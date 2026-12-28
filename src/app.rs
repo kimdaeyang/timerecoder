@@ -48,6 +48,7 @@ struct State {
     local_zone: Tz,
     startup: Option<Result<bool, String>>,
     settings_open: bool,
+    schedule_open: bool,
     editor_open: bool,
     monitor: audio::Monitor,
     draft: Draft,
@@ -299,6 +300,7 @@ impl State {
             local_zone,
             startup: None,
             settings_open: false,
+            schedule_open: false,
             editor_open: false,
             monitor,
             draft: Draft::new(local_zone, None),
@@ -634,6 +636,20 @@ impl State {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                         outer.min + Vec2::new(0.0, offset),
                     ));
+                } else if let Some(outer) = ctx.input(|i| i.viewport().outer_rect)
+                    && let Some(monitor) = ctx.input(|i| i.viewport().monitor_size)
+                    && outer.min.y >= 0.0
+                    && outer.min.y < monitor.y
+                {
+                    let chrome_h = (outer.height() - current.y).max(32.0);
+                    let max_bottom = (monitor.y - 48.0).max(desired_h + chrome_h);
+                    if outer.min.y + desired_h + chrome_h > max_bottom {
+                        let new_y = (max_bottom - desired_h - chrome_h).max(16.0);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                            outer.min.x,
+                            new_y,
+                        )));
+                    }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
                     current.x, desired_h,
@@ -1242,42 +1258,81 @@ impl State {
         ui.add_space(14.0);
         if let Some(medium) = self.config.medium {
             deck::jcard(ui, |ui| {
-                ui.heading(format!("{} 편성표", medium.label()));
                 let feed = self.engine.studio.snapshot.read().unwrap();
-                if let Some(error) = &feed.error {
-                    ui.colored_label(Studio::get(ui).warning, error);
-                }
                 let items = feed.effective(&self.config);
-                if items.is_empty() {
-                    ui.add_space(4.0);
-                    ui.colored_label(Studio::get(ui).muted, "표시할 편성이 없습니다.");
-                }
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        ui.separator();
+                ui.horizontal(|ui| {
+                    let arrow = if self.schedule_open { "▾" } else { "▸" };
+                    let heading = format!("{} 편성표 ({}건)", medium.label(), items.len());
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{arrow}  {heading}"))
+                                    .size(15.0)
+                                    .strong()
+                                    .color(Studio::get(ui).ink),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.schedule_open = !self.schedule_open;
                     }
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [190.0, 26.0],
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{}   {} – {}",
-                                    item.first_date.format("%m/%d"),
-                                    item.start.format("%H:%M:%S"),
-                                    item.end.format("%H:%M:%S")
-                                ))
-                                .color(Studio::get(ui).muted),
-                            ),
-                        );
-                        ui.strong(&item.title);
-                        if let Some(now) = now
-                            && let Some(time) = item.on_date(item.first_date)
-                            && time.start <= now
-                            && now < time.end
-                        {
-                            ui.colored_label(Studio::get(ui).primary, "방송 시간");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_label = if self.schedule_open { "접기" } else { "펼치기" };
+                        if ui.button(toggle_label).clicked() {
+                            self.schedule_open = !self.schedule_open;
                         }
                     });
+                });
+                if let Some(error) = &feed.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(Studio::get(ui).warning, error);
+                }
+                if self.schedule_open {
+                    ui.add_space(8.0);
+                    if items.is_empty() {
+                        ui.colored_label(Studio::get(ui).muted, "표시할 편성이 없습니다.");
+                    } else {
+                        let monitor_h = ui
+                            .ctx()
+                            .input(|i| i.viewport().monitor_size.map(|m| m.y))
+                            .unwrap_or(960.0);
+                        let max_scroll_h = (monitor_h - 560.0).clamp(180.0, 320.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_schedule_list")
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for (index, item) in items.iter().enumerate() {
+                                    if index > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [190.0, 26.0],
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{}   {} – {}",
+                                                    item.first_date.format("%m/%d"),
+                                                    item.start.format("%H:%M:%S"),
+                                                    item.end.format("%H:%M:%S")
+                                                ))
+                                                .color(Studio::get(ui).muted),
+                                            ),
+                                        );
+                                        ui.strong(&item.title);
+                                        if let Some(now) = now
+                                            && let Some(time) = item.on_date(item.first_date)
+                                            && time.start <= now
+                                            && now < time.end
+                                        {
+                                            ui.colored_label(Studio::get(ui).primary, "방송 시간");
+                                        }
+                                    });
+                                }
+                            });
+                    }
                 }
             });
             return;
@@ -2422,6 +2477,53 @@ mod tests {
             Some(&past)
         );
         assert_eq!(state.export_name, "2026122008_아침방송_편집");
+        Ok(())
+    }
+
+    #[test]
+    fn settings_schedule_starts_collapsed_and_toggles_with_bounded_height() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, mut config) = Store::open_in(dir.path().to_owned())?;
+        config.medium = Some(crate::studio::Medium::Radio);
+        let mut state = State::from_config(store, config, None)?;
+        {
+            let mut snapshot = state.engine.studio.snapshot.write().unwrap();
+            let schedules = (0..15)
+                .map(|i| Schedule {
+                    id: Uuid::from_u128((i + 1) as u128),
+                    title: format!("테스트방송{i}"),
+                    enabled: true,
+                    timezone: chrono_tz::Asia::Seoul,
+                    first_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap(),
+                    start: chrono::NaiveTime::from_hms_opt(8 + (i % 12), 0, 0).unwrap(),
+                    end: chrono::NaiveTime::from_hms_opt(9 + (i % 12), 0, 0).unwrap(),
+                    repeat: Repeat::Once,
+                    days: [false; 7],
+                })
+                .collect();
+            snapshot.set_for_test(crate::studio::Medium::Radio, schedules);
+        }
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        state.settings_open = true;
+        let collapsed = render_at(&mut state, &ctx, Some(1.0), vec![]);
+        assert!(!state.schedule_open);
+        assert!(collapsed.iter().any(|(text, _)| text.contains("1R 편성표 (15건)")));
+        assert!(collapsed.iter().any(|(text, _)| text == "펼치기"));
+        assert!(!collapsed.iter().any(|(text, _)| text.contains("테스트방송0")));
+        let collapsed_h = state.settings_needed_height;
+
+        click(&mut state, &ctx, "펼치기");
+        assert!(state.schedule_open);
+        let expanded = render_at(&mut state, &ctx, Some(2.0), vec![]);
+        assert!(expanded.iter().any(|(text, _)| text == "접기"));
+        assert!(expanded.iter().any(|(text, _)| text.contains("테스트방송0")));
+        let expanded_h = state.settings_needed_height;
+        assert!(expanded_h > collapsed_h);
+        assert!(expanded_h - collapsed_h <= 360.0);
+
+        click(&mut state, &ctx, "접기");
+        assert!(!state.schedule_open);
         Ok(())
     }
 }

@@ -42,6 +42,8 @@ struct State {
     preview_day: i64,
     preview_live: bool,
     encoder_ready: bool,
+    encoder_download: EncoderDownload,
+    encoder_job: Option<mpsc::Receiver<Result<PathBuf>>>,
     store: Store,
     config: Config,
     engine: Engine,
@@ -73,6 +75,12 @@ struct State {
     home_needed_height: f32,
     editor_needed_height: f32,
     settings_needed_height: f32,
+}
+
+enum EncoderDownload {
+    Idle,
+    Downloading,
+    Failed(String),
 }
 
 struct ArchiveEntry {
@@ -294,6 +302,8 @@ impl State {
             preview_day: 0,
             preview_live: false,
             encoder_ready: audio::encoder_available(),
+            encoder_download: EncoderDownload::Idle,
+            encoder_job: None,
             store,
             config,
             engine,
@@ -718,7 +728,11 @@ impl State {
         } else if !self.active.is_empty() {
             "녹음 준비 중"
         } else if !self.encoder_ready {
-            "인코더 확인 필요"
+            if matches!(self.encoder_download, EncoderDownload::Downloading) {
+                "인코더 다운로드 중"
+            } else {
+                "인코더 확인 필요"
+            }
         } else if endpoint.error.is_some() {
             "장치 확인 필요"
         } else if !synced {
@@ -749,6 +763,7 @@ impl State {
             level[channel].max(current)
         });
 
+        let mut download_encoder = false;
         let studio = Studio::get(ui);
         let reel_angle = if recording {
             (ui.ctx().input(|i| i.time) as f32 * 1.45) % std::f32::consts::TAU
@@ -896,7 +911,8 @@ impl State {
                     ui.colored_label(studio.led_amber, error);
                 }
                 if !self.encoder_ready {
-                    ui.colored_label(studio.led_amber, "FFmpeg MP3 인코더를 확인하세요.");
+                    download_encoder |=
+                        encoder_warning(ui, studio.led_amber, &self.encoder_download);
                 }
                 if let Some(error) = &endpoint.error {
                     ui.colored_label(studio.led_amber, error);
@@ -1032,6 +1048,9 @@ impl State {
         });
         ui.add_space(15.0);
         drop(feed);
+        if download_encoder {
+            self.start_encoder_download();
+        }
         ui.horizontal(|ui| {
             ui.heading("녹음 완료");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1348,8 +1367,10 @@ impl State {
                         }
                     });
                 });
-                if !self.encoder_ready {
-                    ui.colored_label(Studio::get(ui).warning, "FFmpeg MP3 인코더를 확인하세요.");
+                if !self.encoder_ready
+                    && encoder_warning(ui, Studio::get(ui).warning, &self.encoder_download)
+                {
+                    self.start_encoder_download();
                 }
                 ui.add_space(8.0);
                 if self.config.schedules.is_empty() {
@@ -1687,6 +1708,14 @@ impl State {
         self.update_job = Some(updater::check_in_background());
     }
 
+    fn start_encoder_download(&mut self) {
+        if self.encoder_job.is_some() {
+            return;
+        }
+        self.encoder_download = EncoderDownload::Downloading;
+        self.encoder_job = Some(audio::download_ffmpeg_in_background());
+    }
+
     fn trimming(&mut self, ui: &mut egui::Ui) {
         let mut pick = None;
         deck::jcard(ui, |ui| {
@@ -1927,6 +1956,35 @@ impl State {
                 self.message = Some((format!("녹음 내역 저장 실패 · {error:#}"), true));
             }
         }
+        if let Some(job) = &self.encoder_job {
+            let completed = match job.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("인코더 다운로드가 중단되었습니다.")))
+                }
+            };
+            if let Some(result) = completed {
+                self.encoder_job = None;
+                match result {
+                    Ok(_) => {
+                        self.encoder_ready = audio::encoder_available();
+                        if self.encoder_ready {
+                            self.encoder_download = EncoderDownload::Idle;
+                            self.message =
+                                Some(("FFmpeg MP3 인코더를 설치했습니다.".into(), false));
+                        } else {
+                            self.encoder_download = EncoderDownload::Failed(
+                                "설치 후에도 libmp3lame 인코더를 찾지 못했습니다.".into(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.encoder_download = EncoderDownload::Failed(format!("{error:#}"));
+                    }
+                }
+            }
+        }
         if let Some(job) = &self.update_job {
             let completed = match job.try_recv() {
                 Ok(status) => Some(status),
@@ -2120,6 +2178,39 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui
     );
     ui.end_row();
     response
+}
+
+fn encoder_warning(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    state: &EncoderDownload,
+) -> bool {
+    match state {
+        EncoderDownload::Downloading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.colored_label(color, "FFmpeg MP3 인코더를 다운로드하고 있습니다...");
+            });
+            false
+        }
+        EncoderDownload::Idle | EncoderDownload::Failed(_) => {
+            let button = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("FFmpeg MP3 인코더를 확인하세요. (클릭하여 다운로드)")
+                            .color(color)
+                            .underline(),
+                    )
+                    .frame(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("클릭하면 FFmpeg를 자동으로 내려받아 앱 폴더에 설치합니다.");
+            if let EncoderDownload::Failed(err) = state {
+                ui.colored_label(color, format!("인코더 다운로드 실패 · {err}"));
+            }
+            button.clicked()
+        }
+    }
 }
 
 fn setting_row(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -2524,6 +2615,35 @@ mod tests {
 
         click(&mut state, &ctx, "접기");
         assert!(!state.schedule_open);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_encoder_warning_is_clickable_and_reflects_download_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, config) = Store::open_in(dir.path().to_owned())?;
+        let mut state = State::from_config(store, config, None)?;
+        state.encoder_ready = false;
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let initial = render(&mut state, &ctx, vec![]);
+        assert!(
+            initial
+                .iter()
+                .any(|(text, _)| text.contains("FFmpeg MP3 인코더를 확인하세요. (클릭하여 다운로드)"))
+        );
+        state.encoder_download = EncoderDownload::Downloading;
+        let downloading = render(&mut state, &ctx, vec![]);
+        assert!(
+            downloading
+                .iter()
+                .any(|(text, _)| text.contains("인코더 다운로드 중"))
+        );
+        assert!(
+            downloading
+                .iter()
+                .any(|(text, _)| text.contains("FFmpeg MP3 인코더를 다운로드하고 있습니다..."))
+        );
         Ok(())
     }
 }

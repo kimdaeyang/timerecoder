@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Seek, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -216,6 +216,12 @@ pub fn ffmpeg() -> Command {
     command
 }
 
+const FFMPEG_URLS: &[&str] = &[
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+];
+const MIN_FFMPEG_BYTES: u64 = 1_000_000;
+
 pub fn encoder_available() -> bool {
     ffmpeg().arg("-encoders").output().is_ok_and(|output| {
         output.status.success()
@@ -223,6 +229,141 @@ pub fn encoder_available() -> bool {
                 .split_whitespace()
                 .any(|name| name == "libmp3lame")
     })
+}
+
+pub fn download_ffmpeg_in_background() -> std::sync::mpsc::Receiver<Result<PathBuf>> {
+    let (send, recv) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = send.send(download_and_install_ffmpeg());
+    });
+    recv
+}
+
+fn download_and_install_ffmpeg() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("실행 파일 경로를 찾을 수 없습니다.")?;
+    let install_dir = exe
+        .parent()
+        .context("설치 폴더 경로를 찾을 수 없습니다.")?;
+    let target = install_dir.join("ffmpeg.exe");
+    let staged = install_dir.join("ffmpeg.exe.part");
+
+    // Fail fast if the installation directory is not writable before downloading ~100MB.
+    fs::File::create(&staged)
+        .context("설치 폴더에 ffmpeg.exe를 저장할 권한이 없습니다.")?;
+    let _ = fs::remove_file(&staged);
+
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build()
+        .new_agent();
+
+    let mut zip_file = tempfile::Builder::new()
+        .prefix("ffmpeg-download-")
+        .suffix(".zip")
+        .tempfile()
+        .context("임시 다운로드 파일을 만들지 못했습니다.")?;
+
+    let mut last_error = None;
+    let mut downloaded = false;
+    for url in FFMPEG_URLS {
+        zip_file.as_file_mut().set_len(0)?;
+        zip_file.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
+        match agent
+            .get(*url)
+            .header("User-Agent", format!("timerecoder/{}", env!("CARGO_PKG_VERSION")))
+            .call()
+        {
+            Ok(mut response) => {
+                let mut reader = response.body_mut().as_reader();
+                match std::io::copy(&mut reader, zip_file.as_file_mut()) {
+                    Ok(bytes) if bytes >= MIN_FFMPEG_BYTES => {
+                        zip_file.as_file_mut().flush()?;
+                        downloaded = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        last_error = Some(anyhow::anyhow!(
+                            "다운로드한 FFmpeg 압축 파일 크기가 올바르지 않습니다."
+                        ));
+                    }
+                    Err(err) => {
+                        last_error = Some(
+                            anyhow::Error::from(err)
+                                .context("FFmpeg 압축 파일을 내려받는 중 오류가 발생했습니다."),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                last_error = Some(
+                    anyhow::Error::from(err).context("FFmpeg 다운로드 서버에 연결하지 못했습니다."),
+                );
+            }
+        }
+    }
+    if !downloaded {
+        return Err(last_error
+            .unwrap_or_else(|| anyhow::anyhow!("FFmpeg 다운로드에 실패했습니다.")));
+    }
+
+    let zip_path = zip_file.into_temp_path();
+    let extract_result = extract_ffmpeg_from_zip(&zip_path, &staged);
+    drop(zip_path);
+    if let Err(err) = extract_result {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+
+    let meta = fs::metadata(&staged).context("추출된 ffmpeg.exe를 확인하지 못했습니다.")?;
+    let mut header = [0_u8; 2];
+    {
+        let mut f = fs::File::open(&staged)?;
+        f.read_exact(&mut header)?;
+    }
+    if meta.len() < MIN_FFMPEG_BYTES || &header != b"MZ" {
+        let _ = fs::remove_file(&staged);
+        anyhow::bail!("추출된 ffmpeg.exe 파일이 올바르지 않습니다.");
+    }
+
+    let _ = fs::remove_file(&target);
+    if let Err(err) = fs::rename(&staged, &target) {
+        let _ = fs::remove_file(&staged);
+        return Err(err).context("ffmpeg.exe를 설치 폴더로 옮기지 못했습니다.");
+    }
+    ensure!(
+        encoder_available(),
+        "설치된 FFmpeg에서 libmp3lame 인코더를 확인하지 못했습니다."
+    );
+    Ok(target)
+}
+
+fn extract_ffmpeg_from_zip(zip_path: &Path, dest: &Path) -> Result<()> {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [IO.Compression.ZipFile]::OpenRead($env:FFMPEG_ZIP_PATH)
+try {
+    $entry = $zip.Entries | Where-Object { $_.Name -ieq 'ffmpeg.exe' } | Select-Object -First 1
+    if (-not $entry) { throw 'ZIP 파일에서 ffmpeg.exe를 찾지 못했습니다.' }
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:FFMPEG_OUT_PATH, $true)
+} finally {
+    $zip.Dispose()
+}
+"#;
+    let output = Command::new("powershell.exe")
+        .creation_flags(0x0800_0000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("FFMPEG_ZIP_PATH", zip_path)
+        .env("FFMPEG_OUT_PATH", dest)
+        .output()
+        .context("PowerShell로 FFmpeg 압축을 풀지 못했습니다.")?;
+    ensure!(
+        output.status.success(),
+        "FFmpeg 압축 해제 실패: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 fn encode(
@@ -614,5 +755,33 @@ mod tests {
         assert_eq!(peak.take(), [0.5, 0.0]);
         peak.observe(&[0.25]);
         assert_eq!(peak.take(), [0.25, 0.25]);
+    }
+
+    #[test]
+    fn extracts_ffmpeg_exe_from_nested_zip_with_korean_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nested = dir.path().join("녹음톡_테스트").join("ffmpeg-test").join("bin");
+        fs::create_dir_all(&nested)?;
+        let fake_ffmpeg = nested.join("ffmpeg.exe");
+        fs::write(&fake_ffmpeg, b"MZfake-ffmpeg-binary")?;
+
+        let zip_path = dir.path().join("녹음톡_테스트").join("ffmpeg.zip");
+        let status = Command::new("powershell.exe")
+            .creation_flags(0x0800_0000)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Compress-Archive -Path $env:TEST_SRC -DestinationPath $env:TEST_ZIP -Force",
+            ])
+            .env("TEST_SRC", dir.path().join("녹음톡_테스트").join("ffmpeg-test"))
+            .env("TEST_ZIP", &zip_path)
+            .status()?;
+        assert!(status.success());
+
+        let out_path = dir.path().join("녹음톡_테스트").join("extracted_ffmpeg.exe");
+        extract_ffmpeg_from_zip(&zip_path, &out_path)?;
+        assert_eq!(fs::read(&out_path)?, b"MZfake-ffmpeg-binary");
+        Ok(())
     }
 }

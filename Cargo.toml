@@ -1,8 +1,12 @@
 [package]
 name = "timerecoder"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 description = "Windows scheduled audio recorder and trimmer"
+
+[[bin]]
+name = "녹음톡"
+path = "src/main.rs"
 
 [dependencies]
 raw-window-handle = "0.6"

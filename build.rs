@@ -49,7 +49,7 @@ fn embed_windows_icon() {
     if let Ok(status) = status
         && status.success()
     {
-        println!("cargo:rustc-link-arg-bin=timerecoder={}", res_file.display());
+        println!("cargo:rustc-link-arg-bin=녹음톡={}", res_file.display());
     } else {
         println!("cargo:warning=rc.exe failed to compile assets/app.rc");
     }

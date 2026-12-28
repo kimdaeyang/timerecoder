@@ -6,7 +6,7 @@ Windows에서 예약한 방송을 선택한 사운드 장치로 녹음해 MP3로
 
 ## 녹음 없이 화면 확인하기
 
-`timerecoder.exe --preview`로 실행하거나 전용 미리보기 파일 `timerecoder-preview.exe`를 열면 창 위에 **미리보기 · 실제 녹음 꺼짐**이 표시됩니다. 미리보기에는 예약 녹음 작업을 실행하는 스레드가 없습니다. 임시 폴더에서 시작하므로 운영 설정과 녹음 내역에 영향을 주지 않습니다.
+`녹음톡.exe --preview`로 실행하거나 전용 미리보기 파일 `녹음톡-preview.exe`를 열면 창 위에 **미리보기 · 실제 녹음 꺼짐**이 표시됩니다. 미리보기에는 예약 녹음 작업을 실행하는 스레드가 없습니다. 임시 폴더에서 시작하므로 운영 설정과 녹음 내역에 영향을 주지 않습니다.
 
 - 설치 키가 있는 매체 버튼으로 오늘·내일 실제 편성표를 확인합니다.
 - **녹음 중 화면 보기**를 누르면 선택한 날 첫 방송의 시작 시각과 모의 음량을 표시합니다. 다시 누르면 원래 화면으로 돌아옵니다.
@@ -84,6 +84,16 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 cargo test --locked
 ```
 
-실행 파일은 `target\x86_64-pc-windows-msvc\release\timerecoder.exe`입니다. 예약과 저장 경로는 `%LOCALAPPDATA%\timerecoder\config.json`에 저장합니다. 설정에서 Windows 로그인 시 자동 실행을 켜면 로그인 후 예약 녹음이 재개됩니다. 창을 닫아도 트레이에서 녹음이 계속됩니다. 아이콘을 클릭하면 창이 열리고 우클릭 메뉴에서 종료할 수 있습니다.
+실행 파일은 `target\x86_64-pc-windows-msvc\release\녹음톡.exe`입니다. 예약과 저장 경로는 `%LOCALAPPDATA%\timerecoder\config.json`에 저장합니다. 설정에서 Windows 로그인 시 자동 실행을 켜면 로그인 후 예약 녹음이 재개됩니다. 창을 닫아도 트레이에서 녹음이 계속됩니다. 아이콘을 클릭하면 창이 열리고 우클릭 메뉴에서 종료할 수 있습니다.
+
+배포 패키지를 만들거나 GitHub Releases에 배포할 때는 `scripts\release.ps1`을 사용할 수 있습니다.
+
+```powershell
+# 빌드 및 배포 패키지(dist\녹음톡.exe, dist\timerecoder-v<버전>-windows-x64.zip) 생성
+.\scripts\release.ps1
+
+# GitHub Releases 배포까지 함께 진행
+.\scripts\release.ps1 -Publish
+```
 
 NTP 연결, Windows 오디오 장치 초기화, FFmpeg 내보내기를 현재 PC에서 확인하려면 `cargo test --locked -- --ignored --nocapture`를 실행합니다. 이 테스트는 녹음 스트림을 시작하지 않습니다.

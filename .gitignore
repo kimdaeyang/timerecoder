@@ -10,3 +10,4 @@ studio-cache-*.json
 studio-oauth.local.json
 google-auth.json
 /pc-packages/
+/dist/

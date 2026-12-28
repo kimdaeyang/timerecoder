@@ -22,8 +22,9 @@ fn main() -> eframe::Result {
     updater::cleanup_old();
     let preview = std::env::args_os().any(|s| s == "--preview")
         || std::env::current_exe().is_ok_and(|exe| {
-            exe.file_stem()
-                .is_some_and(|s| s.eq_ignore_ascii_case("timerecoder-preview"))
+            exe.file_stem().is_some_and(|s| {
+                s == "녹음톡-preview" || s.eq_ignore_ascii_case("timerecoder-preview")
+            })
         });
     eframe::run_native(
         if preview {

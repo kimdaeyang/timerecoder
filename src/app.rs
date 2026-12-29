@@ -580,6 +580,16 @@ impl State {
                                                 if ui.button("닫기").clicked() {
                                                     self.close_editor();
                                                 }
+                                                if self.editor.is_some()
+                                                    && ui
+                                                        .add_enabled(
+                                                            self.edit_job.is_none(),
+                                                            egui::Button::new("지난 녹음 목록"),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    self.return_to_archive();
+                                                }
                                             },
                                         );
                                     });
@@ -686,6 +696,16 @@ impl State {
             editor.stop();
         }
         self.editor_open = false;
+    }
+
+    fn return_to_archive(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            editor.stop();
+        }
+        self.editor = None;
+        self.archive_open = true;
+        self.refresh_archive();
+        self.message = None;
     }
 
     fn feedback(&self, ui: &mut egui::Ui) {
@@ -1763,15 +1783,20 @@ impl State {
 
     fn trimming(&mut self, ui: &mut egui::Ui) {
         let mut pick = None;
+        let mut back_to_archive = false;
         deck::jcard(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading("파형 편집");
-                if ui
-                    .toggle_value(&mut self.archive_open, "지난 녹음")
-                    .clicked()
-                    && self.archive_open
+                ui.heading(if self.editor.is_some() {
+                    "파형 편집"
+                } else {
+                    "지난 녹음"
+                });
+                if self.editor.is_some()
+                    && ui
+                        .add_enabled(self.edit_job.is_none(), egui::Button::new("← 지난 녹음"))
+                        .clicked()
                 {
-                    self.refresh_archive();
+                    back_to_archive = true;
                 }
                 if ui
                     .add_enabled(self.edit_job.is_none(), egui::Button::new("다른 파일 열기"))
@@ -1821,28 +1846,67 @@ impl State {
                         } else if filtered.is_empty() {
                             ui.colored_label(Studio::get(ui).muted, "일치하는 녹음이 없습니다.");
                         }
+                        let enabled = self.edit_job.is_none();
                         for (index, entry) in filtered.iter().enumerate() {
                             if index > 0 {
                                 ui.separator();
                             }
-                            let label = format!(
-                                "{}      {}     ·     열기  ›",
-                                entry.date_label, entry.name
-                            );
-                            if ui
-                                .add_enabled(
-                                    self.edit_job.is_none(),
-                                    egui::Button::new(
-                                        RichText::new(label).color(Studio::get(ui).ink),
-                                    )
-                                    .min_size(Vec2::new(ui.available_width(), 30.0))
-                                    .frame(false),
-                                )
-                                .on_hover_text(entry.path.display().to_string())
-                                .clicked()
-                            {
-                                pick = Some(entry.path.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(124.0, 30.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&entry.date_label)
+                                                .color(Studio::get(ui).muted),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(enabled, egui::Button::new("편집"))
+                                            .on_hover_text(entry.path.display().to_string())
+                                            .clicked()
+                                        {
+                                            pick = Some(entry.path.clone());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let name_resp = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&entry.name)
+                                                                .strong()
+                                                                .size(15.0)
+                                                                .color(Studio::get(ui).ink),
+                                                        )
+                                                        .truncate()
+                                                        .sense(if enabled {
+                                                            egui::Sense::click()
+                                                        } else {
+                                                            egui::Sense::hover()
+                                                        }),
+                                                    )
+                                                    .on_hover_text(
+                                                        entry.path.display().to_string(),
+                                                    );
+                                                if enabled
+                                                    && name_resp
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    pick = Some(entry.path.clone());
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            });
                         }
                     });
                 if self.editor.is_some() {
@@ -1918,7 +1982,9 @@ impl State {
                 }
             }
         });
-        if let Some(path) = pick {
+        if back_to_archive {
+            self.return_to_archive();
+        } else if let Some(path) = pick {
             self.load(path);
         }
     }
@@ -2627,6 +2693,17 @@ mod tests {
             Some(&past)
         );
         assert_eq!(state.export_name, "2026122008_아침방송_편집");
+
+        // Return from waveform editor back to the archive list screen.
+        let editing_frame = render_at(&mut state, &ctx, Some(4.0), vec![]);
+        assert!(editing_frame.iter().any(|(text, _)| text == "지난 녹음 목록"));
+        click(&mut state, &ctx, "지난 녹음 목록");
+        assert!(state.editor_open);
+        assert!(state.editor.is_none());
+        assert!(state.archive_open);
+        let returned = render_at(&mut state, &ctx, Some(5.0), vec![]);
+        assert!(returned.iter().any(|(text, _)| text == "2026122008_아침방송"));
+        assert!(returned.iter().any(|(text, _)| text == "편집"));
         Ok(())
     }
 

@@ -30,12 +30,14 @@ pub enum Event {
     Finished {
         id: Uuid,
         title: String,
+        from_schedule: bool,
         result: Result<Option<audio::Saved>>,
     },
     Skipped {
         id: Uuid,
         start: DateTime<Utc>,
         title: String,
+        from_schedule: bool,
     },
 }
 
@@ -152,6 +154,7 @@ fn run(
         if sample_is_current && let Some(now) = status.now() {
             let observed = Instant::now();
             let config = config.read().unwrap();
+            let from_schedule = config.medium.is_some();
             let feed = studio.read().unwrap();
             for schedule in feed
                 .effective(&config)
@@ -173,6 +176,7 @@ fn run(
                         id: schedule.id,
                         start: missed.start,
                         title: schedule.title.clone(),
+                        from_schedule,
                     });
                 }
                 let earliest =
@@ -192,6 +196,8 @@ fn run(
                 };
                 let duration = (occurrence.end - occurrence.start).to_std().unwrap();
                 let path: PathBuf = schedule.recording_path(&config.output, occurrence);
+                let desktop_copy = dirs::desktop_dir()
+                    .and_then(|desktop| schedule.desktop_copy_path(&desktop, occurrence));
                 let id = schedule.id;
                 let title = schedule.title.clone();
                 let source = audio::Source {
@@ -212,10 +218,23 @@ fn run(
                 match thread::Builder::new()
                     .name("loopback capture".into())
                     .spawn(move || {
-                        let result = audio::record(&path, start, duration, &job_stop, &source);
+                        let mut result =
+                            audio::record(&path, start, duration, &job_stop, &source);
+                        if let Ok(Some(saved)) = &mut result
+                            && let Some(desktop_target) = &desktop_copy
+                            && let Err(err) =
+                                audio::copy_numeric_backup(&saved.path, desktop_target)
+                        {
+                            let note = format!("바탕화면 추가 저장 실패 · {err:#}");
+                            saved.warning = Some(match saved.warning.take() {
+                                Some(existing) => format!("{existing} / {note}"),
+                                None => note,
+                            });
+                        }
                         let _ = job_events.send(Event::Finished {
                             id,
                             title: job_title,
+                            from_schedule,
                             result,
                         });
                     }) {
@@ -224,6 +243,7 @@ fn run(
                         let _ = events.send(Event::Finished {
                             id,
                             title,
+                            from_schedule,
                             result: Err(error.into()),
                         });
                     }

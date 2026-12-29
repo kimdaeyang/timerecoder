@@ -203,6 +203,41 @@ pub fn record(
     })
 }
 
+pub fn copy_numeric_backup(source: &Path, target: &Path) -> Result<PathBuf> {
+    let dir = target.parent().context("바탕화면 경로를 찾을 수 없습니다.")?;
+    fs::create_dir_all(dir)?;
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("바탕화면 파일 이름이 올바르지 않습니다.")?;
+    let ext = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp3");
+
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!("{stem}_"))
+        .suffix(".mp3.part")
+        .tempfile_in(dir)?;
+    let mut input = fs::File::open(source)?;
+    std::io::copy(&mut input, temp.as_file_mut())?;
+    temp.as_file_mut().sync_all()?;
+    let temp_path = temp.into_temp_path();
+
+    for index in 1..1000_u32 {
+        let candidate = if index == 1 {
+            dir.join(format!("{stem}.{ext}"))
+        } else {
+            dir.join(format!("{stem}{index}.{ext}"))
+        };
+        if !candidate.exists() && fs::rename(&temp_path, &candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    let _ = fs::remove_file(&temp_path);
+    anyhow::bail!("바탕화면에 저장할 파일 이름을 만들지 못했습니다.")
+}
+
 pub fn ffmpeg() -> Command {
     let binary = std::env::current_exe()
         .ok()
@@ -782,6 +817,33 @@ mod tests {
         let out_path = dir.path().join("녹음톡_테스트").join("extracted_ffmpeg.exe");
         extract_ffmpeg_from_zip(&zip_path, &out_path)?;
         assert_eq!(fs::read(&out_path)?, b"MZfake-ffmpeg-binary");
+        Ok(())
+    }
+
+    #[test]
+    fn copy_numeric_backup_copies_and_keeps_digits_only_on_collision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("2026122908_영동포커스.mp3");
+        fs::write(&src, b"mp3-data-1")?;
+        let target = dir.path().join("2026122908.mp3");
+
+        let first = copy_numeric_backup(&src, &target)?;
+        assert_eq!(first, target);
+        assert_eq!(fs::read(&first)?, b"mp3-data-1");
+
+        fs::write(&src, b"mp3-data-2")?;
+        let second = copy_numeric_backup(&src, &target)?;
+        assert_eq!(second, dir.path().join("20261229082.mp3"));
+        assert_eq!(fs::read(&second)?, b"mp3-data-2");
+        assert!(
+            second
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        );
         Ok(())
     }
 }

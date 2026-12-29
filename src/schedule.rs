@@ -146,6 +146,29 @@ impl Schedule {
         root.join(year)
             .join(format!("{}_{name}.mp3", local_time.format("%Y%m%d%H")))
     }
+
+    pub fn desktop_copy_path(
+        &self,
+        desktop: &std::path::Path,
+        occurrence: Occurrence,
+    ) -> Option<PathBuf> {
+        if !is_podbbang_program(&self.title) {
+            return None;
+        }
+        let local_time = occurrence.start.with_timezone(&self.timezone);
+        Some(desktop.join(format!("{}.mp3", local_time.format("%Y%m%d%H"))))
+    }
+}
+
+pub fn is_podbbang_program(title: &str) -> bool {
+    let normalized: String = title
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    normalized.contains("영동포커스")
+        || normalized.contains("시사정보4u")
+        || normalized.contains("시사정포4u")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -357,5 +380,42 @@ mod tests {
         let occurrence = schedule.on_date("2026-11-01".parse().unwrap()).unwrap();
         assert_eq!(occurrence.start.to_rfc3339(), "2026-11-01T05:30:00+00:00");
         assert_eq!(occurrence.end.to_rfc3339(), "2026-11-01T08:30:00+00:00");
+    }
+
+    #[test]
+    fn podbbang_desktop_path_uses_digits_only_for_target_programs_only() {
+        let desktop = std::path::Path::new("바탕화면");
+        let make = |title: &str, hour: u32| Schedule {
+            id: Uuid::nil(),
+            title: title.into(),
+            enabled: true,
+            timezone: chrono_tz::Asia::Seoul,
+            first_date: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
+            start: NaiveTime::from_hms_opt(hour, 30, 0).unwrap(),
+            end: NaiveTime::from_hms_opt(hour + 1, 0, 0).unwrap(),
+            repeat: Repeat::Once,
+            days: [false; 7],
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+
+        let focus = make("영동포커스", 8);
+        assert_eq!(
+            focus.desktop_copy_path(desktop, focus.on_date(day).unwrap()),
+            Some(desktop.join("2026122908.mp3"))
+        );
+
+        for variant in ["시사정보4U", "시사정포4U", "시사정보 4u"] {
+            let show = make(variant, 16);
+            assert_eq!(
+                show.desktop_copy_path(desktop, show.on_date(day).unwrap()),
+                Some(desktop.join("2026122916.mp3"))
+            );
+        }
+
+        let other = make("음악이 있는 아침", 9);
+        assert_eq!(
+            other.desktop_copy_path(desktop, other.on_date(day).unwrap()),
+            None
+        );
     }
 }

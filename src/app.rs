@@ -101,12 +101,6 @@ struct Notice {
     from_schedule: bool,
 }
 
-impl Notice {
-    fn is_from_schedule(&self) -> bool {
-        self.from_schedule || self.id.is_some_and(|id| id.get_version_num() == 5)
-    }
-}
-
 struct Draft {
     id: Option<Uuid>,
     title: String,
@@ -495,7 +489,7 @@ impl State {
                             self.startup = None;
                             self.message = None;
                         }
-                        if ui.button("편집").clicked() {
+                        if ui.button("지난 녹음").clicked() {
                             self.settings_open = false;
                             self.editor_open = true;
                             if self.editor.is_none() {
@@ -985,22 +979,20 @@ impl State {
                 if let Some(notice) = self.events.iter().find(|event| {
                     event.id == Some(schedule.id) && event.start == Some(item.start)
                 }) {
-                    if self.config.medium.is_some() {
-                        let state = if notice.file.is_some() {
-                            "녹음완료"
-                        } else if notice.text.contains("건너뛰었습니다") {
-                            "녹음 누락"
-                        } else {
-                            "녹음 실패"
-                        };
-                        rows.push((
-                            item.start,
-                            item.end,
-                            schedule.title.as_str(),
-                            state,
-                            notice.file.clone(),
-                        ));
-                    }
+                    let state = if notice.file.is_some() {
+                        "녹음완료"
+                    } else if notice.text.contains("건너뛰었습니다") {
+                        "녹음 누락"
+                    } else {
+                        "녹음 실패"
+                    };
+                    rows.push((
+                        item.start,
+                        item.end,
+                        schedule.title.as_str(),
+                        state,
+                        notice.file.clone(),
+                    ));
                     continue;
                 }
                 let state = if self.preview.is_some() {
@@ -1106,106 +1098,10 @@ impl State {
                 });
             }
         });
-        ui.add_space(15.0);
         drop(feed);
         if download_encoder {
             self.start_encoder_download();
         }
-        ui.horizontal(|ui| {
-            ui.heading("녹음 완료");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("지난 녹음").clicked() {
-                    self.settings_open = false;
-                    self.editor_open = true;
-                    self.archive_open = true;
-                    self.refresh_archive();
-                    self.message = None;
-                }
-            });
-        });
-        let manual_events: Vec<&Notice> = self
-            .events
-            .iter()
-            .filter(|notice| !notice.is_from_schedule())
-            .take(5)
-            .collect();
-        deck::jcard(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if manual_events.is_empty() {
-                ui.colored_label(Studio::get(ui).muted, "완료된 녹음이 없습니다.");
-            }
-            for (index, notice) in manual_events.into_iter().enumerate() {
-                if index > 0 {
-                    ui.separator();
-                }
-                let when = notice
-                    .start
-                    .map(|time| {
-                        time.with_timezone(&zone)
-                            .format("%m/%d  %H:%M:%S")
-                            .to_string()
-                    })
-                    .unwrap_or_default();
-                let color = if notice.warning {
-                    Studio::get(ui).warning
-                } else {
-                    Studio::get(ui).ink
-                };
-                if let Some(path) = &notice.file {
-                    let enabled = self.edit_job.is_none();
-                    let mut edit_clicked = false;
-                    let row = ui.horizontal(|ui| {
-                        ui.set_min_height(30.0);
-                        ui.add_sized(
-                            Vec2::new(124.0, 30.0),
-                            egui::Label::new(RichText::new(when).color(studio.muted))
-                                .halign(egui::Align::Min),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let badge = status_badge(ui, "편집", studio.accent);
-                            if enabled {
-                                edit_clicked = badge
-                                    .interact(egui::Sense::click())
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked();
-                            }
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&notice.text).size(15.0).color(color),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                        });
-                    });
-                    let response = row
-                        .response
-                        .interact(if enabled {
-                            egui::Sense::click()
-                        } else {
-                            egui::Sense::hover()
-                        })
-                        .on_hover_text(path.display().to_string());
-                    if edit_clicked
-                        || enabled
-                            && response
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                    {
-                        open = Some(path.clone());
-                    }
-                } else {
-                    ui.colored_label(
-                        Studio::get(ui).warning,
-                        format!("{when}      {}", notice.text),
-                    );
-                }
-            }
-        });
         if let Some(path) = open {
             self.load(path);
         }
@@ -2501,7 +2397,7 @@ mod tests {
     #[test]
     fn dashboard_opens_settings_and_completed_files_only_on_click() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (store, config) = Store::open_in(dir.path().to_owned())?;
+        let (store, mut config) = Store::open_in(dir.path().to_owned())?;
         assert!(config.schedules.is_empty());
         let archive = dir.path().join("fixture.wav");
         let mut writer = hound::WavWriter::create(
@@ -2517,8 +2413,26 @@ mod tests {
             writer.write_sample(0_i16)?;
         }
         writer.finalize()?;
+        let local_zone = iana_time_zone::get_timezone()
+            .ok()
+            .and_then(|zone| zone.parse::<Tz>().ok())
+            .unwrap_or(chrono_tz::Asia::Seoul);
+        let today = Utc::now().with_timezone(&local_zone).date_naive();
+        let done_schedule = Schedule {
+            id: Uuid::nil(),
+            title: "완료방송".into(),
+            enabled: true,
+            timezone: local_zone,
+            first_date: today,
+            start: chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap(),
+            end: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            repeat: Repeat::Once,
+            days: [false; 7],
+        };
+        let done_start = done_schedule.on_date(today).unwrap().start;
+        config.schedules.push(done_schedule);
         let notices = VecDeque::from([Notice {
-            start: Some(Utc::now()),
+            start: Some(done_start),
             id: Some(Uuid::nil()),
             text: "완료방송".into(),
             warning: false,
@@ -2874,10 +2788,11 @@ mod tests {
         assert!(frame.iter().any(|(text, _)| text == "아침방송"));
         assert!(frame.iter().any(|(text, _)| text == "녹음완료"));
         assert!(frame.iter().any(|(text, _)| text == "저녁방송"));
-        // Schedule recording must NOT appear in the bottom "녹음 완료" section
+        // Top header button is renamed to "지난 녹음", and bottom "녹음 완료" section is removed
+        assert!(frame.iter().any(|(text, _)| text == "지난 녹음"));
+        assert!(!frame.iter().any(|(text, _)| text == "녹음 완료"));
         assert!(!frame.iter().any(|(text, _)| text == "아침방송 · MP3 보관 완료"));
-        // Manual recording DOES appear in the bottom "녹음 완료" section
-        assert!(frame.iter().any(|(text, _)| text == "직접예약방송 · MP3 보관 완료"));
+        assert!(!frame.iter().any(|(text, _)| text == "직접예약방송 · MP3 보관 완료"));
 
         // Click the "편집" button on the "아침방송" row in "오늘의 녹음 예약"
         let morning_y = frame
